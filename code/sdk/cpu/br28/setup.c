@@ -213,6 +213,10 @@ void setup_arch()
 
     //上电初始所有io
     port_init();
+#ifdef TCFG_POWER_HOLD_PORT
+    // S4 supplies the board until PC0 drives Q3 and keeps Q4 on.
+    gpio_direction_output(TCFG_POWER_HOLD_PORT, 1);
+#endif
     port_hd_init(1);
 
 

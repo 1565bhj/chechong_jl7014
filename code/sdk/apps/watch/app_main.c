@@ -122,12 +122,23 @@ extern const int support_user_file_update_v2_en;
 extern void ex_flash_file_download_init(void);
 extern void user_file_flash_file_download_init(void);
 
+#ifdef CONFIG_BOARD_XIANCHONG
+static void xianchong_uptime(void *priv)
+{
+    printf("[XC] uptime %u ms\n", timer_get_ms());
+}
+#endif
+
 void app_main()
 {
 #if TCFG_PSRAM_UI_EFFECT
     static struct effect_sca_alpha sal = {0};
 #endif
     log_info("app_main \n");
+#ifdef CONFIG_BOARD_XIANCHONG
+    puts("[XC] SDK started, PC0 power hold active\n");
+    sys_timer_add(NULL, xianchong_uptime, 5000);
+#endif
 
     if (config_system_info) {
         sys_timer_add(NULL, task_info, 10 * 1000);

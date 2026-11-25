@@ -1070,7 +1070,9 @@ struct port_wakeup ldoin_port = {
 
 const struct wakeup_param wk_param = {
 /* #if (!TCFG_LP_TOUCH_KEY_ENABLE) */
+#if TCFG_TOUCH_PANEL_ENABLE
 	.port[1] = &port0,
+#endif
 /* #endif */
 #if (TCFG_TEST_BOX_ENABLE || TCFG_CHARGESTORE_ENABLE || TCFG_ANC_BOX_ENABLE)
 	.port[2] = &port1,
@@ -1115,6 +1117,9 @@ static void key_wakeup_enable()
 void debug_uart_init(const struct uart_platform_data *data)
 {
 #if TCFG_UART0_ENABLE
+#ifdef CONFIG_BOARD_XIANCHONG
+    usb_iomode(1);  // DP carries UART TX while the application is running.
+#endif
     if (data) {
         uart_init(data);
     } else {
@@ -1474,7 +1479,9 @@ void board_set_soft_poweroff(void)
     power_awakeup_gpio_filter(IO_VBTCH_DET, PORT_FLT_16ms);
 #endif
 
+#if (TCFG_IOKEY_ENABLE || TCFG_ADKEY_ENABLE)
     key_wakeup_enable();
+#endif
 
 #if (TCFG_UI_ENABLE && TCFG_SPI_LCD_ENABLE)
 	if (lcd_spi_data.pin_reset != NO_CONFIG_PORT) {

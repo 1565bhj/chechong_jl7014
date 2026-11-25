@@ -4,13 +4,18 @@
 /*
  *  板级配置选择
  */
-#define CONFIG_BOARD_701N_DEMO
+#define CONFIG_BOARD_XIANCHONG
+// #define CONFIG_BOARD_701N_DEMO
 // #define CONFIG_BOARD_7012A_DEMO
 // #define CONFIG_BOARD_7012A7_DEMO //内封8/16m flash
 // #define CONFIG_BOARD_701N_LVGL_DEMO
 // #define CONFIG_BOARD_AD2802E_DEMO
 // #define CONFIG_BOARD_7014F5_DEMO
 // #define CONFIG_BOARD_701N_NANDFLASH_DEMO
+
+#ifdef CONFIG_BOARD_XIANCHONG
+#define CONFIG_BOARD_7014F5_DEMO
+#endif
 
 #include "media/audio_def.h"
 #include "board_701n_demo/board_701n_demo_cfg.h"

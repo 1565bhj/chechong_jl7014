@@ -5,7 +5,12 @@
 
 #ifdef CONFIG_BOARD_7014F5_DEMO
 
+#ifdef CONFIG_BOARD_XIANCHONG
+#define TCFG_FUNC_TINY_ENABLE                1
+#else
 #define TCFG_FUNC_TINY_ENABLE				0 // 功能精简。关闭UI、本地播放、蓝牙发射、宜动健康APP等相关功能
+
+#endif
 
 #define CONFIG_SDFILE_ENABLE
 
@@ -1595,6 +1600,23 @@ DAC硬件上的连接方式,可选的配置：
 #undef TCFG_AEC_ENABLE
 #define TCFG_AEC_ENABLE 0
 #endif//TCFG_AEC_ENABLE
+#endif
+
+#ifdef CONFIG_BOARD_XIANCHONG
+#define TCFG_POWER_HOLD_PORT                IO_PORTC_00
+#define TCFG_POWER_KEY_PORT                 IO_PORTB_01
+#undef TCFG_UART0_TX_PORT
+#define TCFG_UART0_TX_PORT                  IO_PORT_DP
+#undef TCFG_UART0_BAUDRATE
+#define TCFG_UART0_BAUDRATE                 115200
+#undef TCFG_LOWPOWER_LOWPOWER_SEL
+#define TCFG_LOWPOWER_LOWPOWER_SEL          0
+#undef TCFG_IOKEY_ENABLE
+#define TCFG_IOKEY_ENABLE                   0
+#undef TCFG_CHIP_RESET_PIN
+#define TCFG_CHIP_RESET_PIN                 NO_CONFIG_PORT
+#undef TCFG_AUDIO_DAC_PA_PORT
+#define TCFG_AUDIO_DAC_PA_PORT              NO_CONFIG_PORT
 #endif
 
 #include "usb_common_def.h"
