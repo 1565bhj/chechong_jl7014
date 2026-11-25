@@ -123,6 +123,57 @@ extern void ex_flash_file_download_init(void);
 extern void user_file_flash_file_download_init(void);
 
 #ifdef CONFIG_BOARD_XIANCHONG
+/* The press which powered the board must be released before S4 can shut it down. */
+static void xianchong_power_key_scan(void *priv)
+{
+    enum {
+        WAIT_BOOT_RELEASE, WAIT_PRESS, MEASURE_PRESS, WAIT_OFF_RELEASE, SHUTTING_DOWN
+    };
+    static u8 state = WAIT_BOOT_RELEASE;
+    static u8 last_pressed = 1;
+    static u32 changed_at;
+    static u32 pressed_at;
+    u8 pressed = !gpio_read(TCFG_POWER_KEY_PORT);
+    u32 now = timer_get_ms();
+
+    if (pressed != last_pressed) {
+        last_pressed = pressed;
+        changed_at = now;
+    }
+    if (now - changed_at < 40) {
+        return;
+    }
+
+    switch (state) {
+    case WAIT_BOOT_RELEASE:
+        if (!pressed) {
+            state = WAIT_PRESS;
+        }
+        break;
+    case WAIT_PRESS:
+        if (pressed) {
+            pressed_at = changed_at;
+            state = MEASURE_PRESS;
+        }
+        break;
+    case MEASURE_PRESS:
+        if (!pressed) {
+            state = WAIT_PRESS;
+        } else if (now - pressed_at >= 2000) {
+            puts("[XC] S4 held; release to power off\n");
+            state = WAIT_OFF_RELEASE;
+        }
+        break;
+    case WAIT_OFF_RELEASE:
+        if (!pressed) {
+            state = SHUTTING_DOWN;
+            puts("[XC] S4 released; shutting down\n");
+            sys_enter_soft_poweroff(NULL);
+        }
+        break;
+    }
+}
+
 static void xianchong_uptime(void *priv)
 {
     printf("[XC] uptime %u ms\n", timer_get_ms());
@@ -137,6 +188,11 @@ void app_main()
     log_info("app_main \n");
 #ifdef CONFIG_BOARD_XIANCHONG
     puts("[XC] SDK started, PC0 power hold active\n");
+    gpio_set_direction(TCFG_POWER_KEY_PORT, 1);
+    gpio_set_pull_down(TCFG_POWER_KEY_PORT, 0);
+    gpio_set_pull_up(TCFG_POWER_KEY_PORT, 1);
+    gpio_set_die(TCFG_POWER_KEY_PORT, 1);
+    sys_timer_add(NULL, xianchong_power_key_scan, 20);
     sys_timer_add(NULL, xianchong_uptime, 5000);
 #endif
 

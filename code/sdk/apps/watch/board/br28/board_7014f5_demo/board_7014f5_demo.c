@@ -1500,6 +1500,10 @@ void board_set_soft_poweroff(void)
 
 
 
+#ifdef CONFIG_BOARD_XIANCHONG
+    /* Keep the external supply on while the SDK puts the remaining pins to sleep. */
+    soff_gpio_protect(TCFG_POWER_HOLD_PORT);
+#endif
 	board_set_soft_poweroff_common(NULL);
 
 	dac_power_off();
@@ -1511,6 +1515,9 @@ void board_set_soft_poweroff(void)
 		P3_OSL_CON &= ~(BIT(0));
 		P3_OSL_CON &= ~(BIT(1)); // dis 32k
 	}
+#endif
+#ifdef CONFIG_BOARD_XIANCHONG
+    gpio_direction_output(TCFG_POWER_HOLD_PORT, 0);
 #endif
 }
 
