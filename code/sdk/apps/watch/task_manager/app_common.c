@@ -729,10 +729,12 @@ static void app_common_device_event_handler(struct sys_event *event)
         cat1_module_update_task_del(event->u.cfg_tool.event);
         break;
 #endif
+#if (TCFG_BLE_DEMO_SELECT == DEF_BLE_DEMO_RCSP_DEMO)
     case DEVICE_EVENT_FROM_BOTA:
         extern void bota_dev_event_handler(struct sys_event * evt);
         bota_dev_event_handler(event);
         break;
+#endif
     default:
         /* printf("unknow SYS_DEVICE_EVENT!!, %x\n", (u32)event->arg); */
         break;
