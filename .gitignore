@@ -1,0 +1,11 @@
+# Make and Code::Blocks build products
+/code/**/objs/
+/code/**/obj/Release/
+/code/**/obj/Debug/
+/code/**/*.elf
+/code/**/*.elf.objs.txt
+/code/**/*.layout
+/code/**/*.depend
+
+# UI editor session logs
+**/project/debug/*.log
