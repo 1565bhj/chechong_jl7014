@@ -96,6 +96,10 @@ enum {
 #define SINE_WTONE_LOW_POWER        4
 #define SINE_WTONE_RING             5
 #define SINE_WTONE_MAX_VOLUME       6
+#ifdef CONFIG_BOARD_XIANCHONG
+#define SINE_WTONE_XIANCHONG_SPEAKER_TEST 7
+#define TONE_XIANCHONG_SPEAKER_TEST DEFAULT_SINE_TONE(SINE_WTONE_XIANCHONG_SPEAKER_TEST)
+#endif
 
 #define TONE_REPEAT_BEGIN(a)  (char *)((0x1 << 30) | (a & 0xffff))
 #define TONE_REPEAT_END()     (char *)(0x2 << 30)

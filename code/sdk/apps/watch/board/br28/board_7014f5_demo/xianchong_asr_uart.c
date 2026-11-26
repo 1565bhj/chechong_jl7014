@@ -2,8 +2,10 @@
 
 #ifdef CONFIG_BOARD_XIANCHONG
 #include "system/includes.h"
+#include "app_main.h"
+#include "tone_player.h"
+#include "audio_config.h"
 #include "../uart_v1.h"
-#include "xianchong_mic_capture.h"
 
 static u8 asr_rx_dma[256] __attribute__((aligned(4)));
 static volatile u32 asr_overflows;
@@ -26,7 +28,16 @@ static void asr_wake_word_match(const u8 *bytes, u32 count)
         if (asr_wake_match_len == sizeof(wake_frame)) {
             puts("[ASR] wake word detected: \xE4\xBD\xA0\xE5\xA5\xBD\xE8\x8A\xAF\xE5\xAE\x9D\n");
             asr_wake_match_len = 0;
-            xianchong_mic_capture_request();
+            if (tone_get_status()) {
+                puts("[SPK] tone busy; test request ignored\n");
+            } else if (app_var.goto_poweroff_flag) {
+                puts("[SPK] power-off pending; test request ignored\n");
+            } else {
+                printf("[SPK] request 1kHz/250ms, volume=%u/%u\n",
+                       (unsigned)get_tone_vol(), (unsigned)get_max_sys_vol());
+                printf("[SPK] tone request result=%d\n",
+                       tone_play(TONE_XIANCHONG_SPEAKER_TEST, 1));
+            }
         }
     }
 }

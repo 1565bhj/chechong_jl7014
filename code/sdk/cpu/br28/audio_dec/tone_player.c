@@ -121,6 +121,11 @@ static const struct sin_param sine_tws_max_volume[] = {
     {260 << 9, 7619, 0, 100},
     {400 << 9, 2539, 0, 100},
 };
+#ifdef CONFIG_BOARD_XIANCHONG
+static const struct sin_param sine_xianchong_speaker_test[] = {
+    {1000 << 9, 4000, 0, 100},
+};
+#endif
 #endif
 
 //////////////////////////////////////////////////////////////////////////////
@@ -167,6 +172,12 @@ static const struct sin_param *get_sine_param_data(u8 id, u8 *num)
         param_data = sine_tws_max_volume;
         *num = ARRAY_SIZE(sine_tws_max_volume);
         break;
+#ifdef CONFIG_BOARD_XIANCHONG
+    case SINE_WTONE_XIANCHONG_SPEAKER_TEST:
+        param_data = sine_xianchong_speaker_test;
+        *num = ARRAY_SIZE(sine_xianchong_speaker_test);
+        break;
+#endif
 #endif
     default:
         return NULL;

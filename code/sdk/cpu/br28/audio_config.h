@@ -119,7 +119,11 @@
 #if ((SYS_VOL_TYPE == VOL_TYPE_DIGITAL) || (SYS_VOL_TYPE == VOL_TYPE_DIGITAL_HW))
 #define SYS_MAX_VOL             MAX_DIG_VOL
 #define SYS_DEFAULT_VOL         0//SYS_MAX_VOL
+#ifdef CONFIG_BOARD_XIANCHONG
+#define SYS_DEFAULT_TONE_VOL    4
+#else
 #define SYS_DEFAULT_TONE_VOL    8
+#endif
 #define SYS_DEFAULT_SIN_VOL    	6
 
 #elif (SYS_VOL_TYPE == VOL_TYPE_AD)
