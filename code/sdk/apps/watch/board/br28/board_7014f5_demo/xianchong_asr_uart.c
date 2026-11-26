@@ -7,6 +7,27 @@
 static u8 asr_rx_dma[256] __attribute__((aligned(4)));
 static volatile u32 asr_overflows;
 static u16 asr_timer;
+static u8 asr_wake_match_len;
+
+static void asr_wake_word_match(const u8 *bytes, u32 count)
+{
+    static const u8 wake_frame[] = {
+        0x7e, 0x06, 0xff, 0x06, 0x01, 0x01, 0x0d, 0xef
+    };
+
+    for (u32 i = 0; i < count; i++) {
+        if (bytes[i] == wake_frame[asr_wake_match_len]) {
+            asr_wake_match_len++;
+        } else {
+            asr_wake_match_len = (bytes[i] == wake_frame[0]) ? 1 : 0;
+        }
+
+        if (asr_wake_match_len == sizeof(wake_frame)) {
+            puts("[ASR] wake word detected: \xE4\xBD\xA0\xE5\xA5\xBD\xE8\x8A\xAF\xE5\xAE\x9D\n");
+            asr_wake_match_len = 0;
+        }
+    }
+}
 
 static void asr_uart_irq(uart_dev port, enum uart_event_v1 event)
 {
@@ -21,13 +42,15 @@ static void asr_uart_read(void *priv)
     static const char hex[] = "0123456789ABCDEF";
     u8 bytes[32];
     char line[3 * sizeof(bytes)];
+    u32 before_read = asr_overflows;
+    int count = uart_recv_bytes(UART_NUM_2, bytes, sizeof(bytes));
     u32 overflows = asr_overflows;
     if (overflows != reported_overflows) {
         reported_overflows = overflows;
+        asr_wake_match_len = 0;
         printf("[ASR] RX overflow: %u total, data lost\n", overflows);
     }
 
-    int count = uart_recv_bytes(UART_NUM_2, bytes, sizeof(bytes));
     if (count < 0) {
         printf("[ASR] RX stopped: %d\n", count);
         sys_timer_del(asr_timer);
@@ -36,6 +59,10 @@ static void asr_uart_read(void *priv)
     }
     if (!count) {
         return;
+    }
+    // An overflow resets the RX FIFO. A read spanning that reset is ambiguous.
+    if (before_read == overflows) {
+        asr_wake_word_match(bytes, count);
     }
     for (int i = 0; i < count; i++) {
         line[3 * i] = hex[bytes[i] >> 4];
