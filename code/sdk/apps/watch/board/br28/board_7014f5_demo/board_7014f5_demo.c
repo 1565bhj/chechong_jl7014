@@ -1028,7 +1028,21 @@ struct port_wakeup port1 = {
 };
 #endif
 
-#if (TCFG_IOKEY_ENABLE || TCFG_ADKEY_ENABLE)
+#ifdef CONFIG_BOARD_XIANCHONG
+static const struct port_wakeup s4_wakeup = {
+    .pullup_down_enable = ENABLE,
+    .edge = FALLING_EDGE,
+    .iomap = TCFG_POWER_KEY_PORT,
+};
+
+static void xianchong_power_key_input(void)
+{
+    gpio_set_direction(TCFG_POWER_KEY_PORT, 1);
+    gpio_set_pull_down(TCFG_POWER_KEY_PORT, 0);
+    gpio_set_pull_up(TCFG_POWER_KEY_PORT, 1);
+    gpio_set_die(TCFG_POWER_KEY_PORT, 1);
+}
+#elif (TCFG_IOKEY_ENABLE || TCFG_ADKEY_ENABLE)
 struct port_wakeup port2 = {
 	// 暂时先用作触摸板外部中断检测
     .pullup_down_enable = ENABLE,                            //配置I/O 内部上下拉是否使能
@@ -1078,7 +1092,9 @@ const struct wakeup_param wk_param = {
 	.port[2] = &port1,
 #endif
 
-#if (TCFG_IOKEY_ENABLE || TCFG_ADKEY_ENABLE)
+#ifdef CONFIG_BOARD_XIANCHONG
+    .port[3] = &s4_wakeup,
+#elif (TCFG_IOKEY_ENABLE || TCFG_ADKEY_ENABLE)
     .port[3] = &port2,
 #endif
 
@@ -1463,7 +1479,10 @@ void board_set_soft_poweroff(void)
 
 
 	//power按键
-#if TCFG_IOKEY_ENABLE
+#ifdef CONFIG_BOARD_XIANCHONG
+    xianchong_power_key_input();
+    soff_gpio_protect(TCFG_POWER_KEY_PORT);
+#elif TCFG_IOKEY_ENABLE
     soff_gpio_protect(TCFG_IOKEY0);
 #endif
 
@@ -1479,7 +1498,7 @@ void board_set_soft_poweroff(void)
     power_awakeup_gpio_filter(IO_VBTCH_DET, PORT_FLT_16ms);
 #endif
 
-#if (TCFG_IOKEY_ENABLE || TCFG_ADKEY_ENABLE)
+#if defined(CONFIG_BOARD_XIANCHONG) || TCFG_IOKEY_ENABLE || TCFG_ADKEY_ENABLE
     key_wakeup_enable();
 #endif
 
@@ -1517,7 +1536,12 @@ void board_set_soft_poweroff(void)
 	}
 #endif
 #ifdef CONFIG_BOARD_XIANCHONG
-    gpio_direction_output(TCFG_POWER_HOLD_PORT, 0);
+    /* R6 turns Q3 off when PC0 floats. A strapped PWR_HOLD may stay high. */
+    gpio_set_pull_up(TCFG_POWER_HOLD_PORT, 0);
+    gpio_set_pull_down(TCFG_POWER_HOLD_PORT, 0);
+    gpio_set_direction(TCFG_POWER_HOLD_PORT, 1);
+    gpio_set_die(TCFG_POWER_HOLD_PORT, 0);
+    gpio_set_dieh(TCFG_POWER_HOLD_PORT, 0);
 #endif
 }
 
