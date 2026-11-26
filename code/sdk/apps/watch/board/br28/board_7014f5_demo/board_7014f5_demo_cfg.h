@@ -1607,6 +1607,8 @@ DAC硬件上的连接方式,可选的配置：
 #define TCFG_POWER_KEY_PORT                 IO_PORTB_01
 #define TCFG_POWER_KEY_DEBOUNCE_MS          40
 #define TCFG_POWER_KEY_HOLD_MS              2000
+#define TCFG_ASR_UART_RX_PORT               IO_PORTA_06
+#define TCFG_ASR_UART_BAUDRATE              9600
 #undef TCFG_UART0_TX_PORT
 #define TCFG_UART0_TX_PORT                  IO_PORT_DP
 #undef TCFG_UART0_BAUDRATE
