@@ -1626,6 +1626,8 @@ DAC硬件上的连接方式,可选的配置：
 #define TCFG_CHIP_RESET_PIN                 NO_CONFIG_PORT
 #undef TCFG_AUDIO_DAC_PA_PORT
 #define TCFG_AUDIO_DAC_PA_PORT              NO_CONFIG_PORT
+#undef TCFG_AUDIO_DAC_CONNECT_MODE
+#define TCFG_AUDIO_DAC_CONNECT_MODE         DAC_OUTPUT_MONO_L
 #endif
 
 #include "usb_common_def.h"

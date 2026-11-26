@@ -1329,14 +1329,14 @@ void board_init()
 	sd_power_config(4);
 #endif
 
-#if (TCFG_AUDIO_DAC_CONNECT_MODE == DAC_OUTPUT_MONO_LR_DIFF)
+#if (TCFG_AUDIO_DAC_CONNECT_MODE == DAC_OUTPUT_MONO_LR_DIFF) || defined(CONFIG_BOARD_XIANCHONG)
 	// dacrp和pg8合绑，设置高阻
 	gpio_set_pull_up(IO_PORTG_08, 0);
 	gpio_set_pull_down(IO_PORTG_08, 0);
 	gpio_set_direction(IO_PORTG_08, 1);
     gpio_set_die(IO_PORTG_08, 0);
     gpio_set_dieh(IO_PORTG_08, 0);
-#endif /* #if (TCFG_AUDIO_DAC_CONNECT_MODE == DAC_OUTPUT_MONO_LR_DIFF) */
+#endif /* DACRP/PG8 share a board-level feedback net on Xianchong. */
 
 	// pc8和dm合绑，设置高阻
 	gpio_set_pull_up(IO_PORTC_08, 0);
