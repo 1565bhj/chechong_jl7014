@@ -483,7 +483,12 @@ DAC硬件上的连接方式,可选的配置：
 #define TCFG_CALL_USE_DIGITAL_VOLUME		0
 
 /*MIC模式配置:单端隔直电容模式/差分隔直电容模式/单端省电容模式*/
+#ifdef CONFIG_BOARD_XIANCHONG
+// M+/M- are AC coupled to PA1/PA2; PA0 supplies the external bias resistor.
+#define TCFG_AUDIO_MIC_MODE                 AUDIO_MIC_CAP_DIFF_MODE
+#else
 #define TCFG_AUDIO_MIC_MODE                 AUDIO_MIC_CAP_MODE
+#endif
 #define TCFG_AUDIO_MIC1_MODE                AUDIO_MIC_CAP_MODE
 #define TCFG_AUDIO_MIC2_MODE                AUDIO_MIC_CAP_MODE
 #define TCFG_AUDIO_MIC3_MODE                AUDIO_MIC_CAP_MODE

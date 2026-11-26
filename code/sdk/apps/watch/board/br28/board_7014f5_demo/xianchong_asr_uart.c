@@ -3,6 +3,7 @@
 #ifdef CONFIG_BOARD_XIANCHONG
 #include "system/includes.h"
 #include "../uart_v1.h"
+#include "xianchong_mic_capture.h"
 
 static u8 asr_rx_dma[256] __attribute__((aligned(4)));
 static volatile u32 asr_overflows;
@@ -25,6 +26,7 @@ static void asr_wake_word_match(const u8 *bytes, u32 count)
         if (asr_wake_match_len == sizeof(wake_frame)) {
             puts("[ASR] wake word detected: \xE4\xBD\xA0\xE5\xA5\xBD\xE8\x8A\xAF\xE5\xAE\x9D\n");
             asr_wake_match_len = 0;
+            xianchong_mic_capture_request();
         }
     }
 }

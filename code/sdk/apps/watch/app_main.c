@@ -124,6 +124,7 @@ extern void ex_flash_file_download_init(void);
 extern void user_file_flash_file_download_init(void);
 
 #ifdef CONFIG_BOARD_XIANCHONG
+#include "board/br28/board_7014f5_demo/xianchong_mic_capture.h"
 /* The press which powered the board must be released before S4 can shut it down. */
 static void xianchong_power_key_scan(void *priv)
 {
@@ -163,6 +164,7 @@ static void xianchong_power_key_scan(void *priv)
         } else if (now - pressed_at >= TCFG_POWER_KEY_HOLD_MS) {
             puts("[XC] S4 held; release to power off\n");
             state = WAIT_OFF_RELEASE;
+            xianchong_mic_capture_shutdown();
         }
         break;
     case WAIT_OFF_RELEASE:
