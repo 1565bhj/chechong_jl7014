@@ -24,6 +24,7 @@
 #include "fs/virfat_flash.h"
 #include "norflash_sfc.h"
 #include "asm/power/power_port.h"
+#include "asm/timer.h"
 #include "rtc/alarm.h"
 #include "data_export.h"
 #include "data_export_to_file.h"
@@ -1241,9 +1242,52 @@ void op_aos_get_auth_status(void)
 #endif
 extern void cfg_file_parse(u8 idx);
 
+#ifdef CONFIG_BOARD_XIANCHONG
+static bool xianchong_s4_boot_held(void)
+{
+    u8 last_pressed = !gpio_read(TCFG_POWER_KEY_PORT);
+    u32 changed_at = timer_get_ms();
+    u32 pressed_at = changed_at;
+    bool confirmed = false;
+
+    for (;;) {
+        u8 pressed = !gpio_read(TCFG_POWER_KEY_PORT);
+        u32 now = timer_get_ms();
+        if (pressed != last_pressed) {
+            last_pressed = pressed;
+            changed_at = now;
+        }
+        if (now - changed_at >= TCFG_POWER_KEY_DEBOUNCE_MS) {
+            if (!pressed) {
+                return false;
+            }
+            if (!confirmed) {
+                confirmed = true;
+                pressed_at = changed_at;
+            }
+            if (now - pressed_at >= TCFG_POWER_KEY_HOLD_MS) {
+                return true;
+            }
+        }
+        os_time_dly(1);
+    }
+}
+#endif
+
 void board_init()
 {
     board_power_init();
+#ifdef CONFIG_BOARD_XIANCHONG
+    xianchong_power_key_input();
+    if (is_wakeup_source(PWR_WK_REASON_EDGE_INDEX3)) {
+        puts("[XC] wake on S4/PB1 falling edge\n");
+    }
+    while (!xianchong_s4_boot_held()) {
+        puts("[XC] S4 idle or short press; entering soft off\n");
+        power_set_soft_poweroff();
+    }
+    puts("[XC] S4 held 2 s; starting\n");
+#endif
     //adc_vbg_init();
     adc_init();
     cfg_file_parse(0);

@@ -1,6 +1,7 @@
 #include "system/includes.h"
 #include "app_config.h"
 #include "asm/pwm_led.h"
+#include "asm/timer.h"
 #include "tone_player.h"
 #include "ui_manage.h"
 #include "app_main.h"
@@ -140,7 +141,7 @@ static void xianchong_power_key_scan(void *priv)
         last_pressed = pressed;
         changed_at = now;
     }
-    if (now - changed_at < 40) {
+    if (now - changed_at < TCFG_POWER_KEY_DEBOUNCE_MS) {
         return;
     }
 
@@ -159,7 +160,7 @@ static void xianchong_power_key_scan(void *priv)
     case MEASURE_PRESS:
         if (!pressed) {
             state = WAIT_PRESS;
-        } else if (now - pressed_at >= 2000) {
+        } else if (now - pressed_at >= TCFG_POWER_KEY_HOLD_MS) {
             puts("[XC] S4 held; release to power off\n");
             state = WAIT_OFF_RELEASE;
         }
@@ -188,10 +189,6 @@ void app_main()
     log_info("app_main \n");
 #ifdef CONFIG_BOARD_XIANCHONG
     puts("[XC] SDK started, PC0 power hold active\n");
-    gpio_set_direction(TCFG_POWER_KEY_PORT, 1);
-    gpio_set_pull_down(TCFG_POWER_KEY_PORT, 0);
-    gpio_set_pull_up(TCFG_POWER_KEY_PORT, 1);
-    gpio_set_die(TCFG_POWER_KEY_PORT, 1);
     sys_timer_add(NULL, xianchong_power_key_scan, 20);
     sys_timer_add(NULL, xianchong_uptime, 5000);
 #endif
