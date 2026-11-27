@@ -10,10 +10,12 @@
 #include "xianchong_mic_capture.h"
 
 #define MIC_RATE           16000u
-#define MIC_CAPTURE_MS      1500u
+#define TONE_LEAD_MS         400u
+#define TONE_TAIL_MS         600u
+#define MIC_CAPTURE_MS     (TONE_LEAD_MS + XIANCHONG_TEST_TONE_MS + TONE_TAIL_MS)
 #define MIC_FRAMES         (MIC_RATE * MIC_CAPTURE_MS / 1000u)
 #define MIC_CHANNELS            2u
-#define TONE_AT_FRAME      (MIC_RATE * 400u / 1000u)
+#define TONE_AT_FRAME      (MIC_RATE * TONE_LEAD_MS / 1000u)
 #define MIC_GAIN               8
 #define REF_GAIN               0
 #define MIC_PREPARE_MS      1000u
