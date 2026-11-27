@@ -674,10 +674,17 @@ void audio_encoder_task1_close(void)
 #endif
 
 //////////////////////////////////////////////////////////////////////////////
+#ifdef CONFIG_BOARD_XIANCHONG
+static OS_MUTEX adc_owner_mutex;
+#endif
+
 int audio_enc_init()
 {
     printf("audio_enc_init\n");
 
+#ifdef CONFIG_BOARD_XIANCHONG
+    os_mutex_create(&adc_owner_mutex);
+#endif
     audio_adc_init(&adc_hdl, &adc_data);
 
 #if TCFG_AUDIO_CVP_DUT_ENABLE
@@ -918,7 +925,85 @@ static void audio_adc_mode_output_handler(void *priv, s16 *data, int len)
     }
 }
 
-static int audio_adc_mode_open(void)
+#ifdef CONFIG_BOARD_XIANCHONG
+static struct audio_adc_output_hdl *pair_output;
+
+// Called with adc_owner_mutex held. Unregistration waits for the IRQ callback.
+static void close_adc_pair(void)
+{
+    audio_adc_mic_close(&adc_mode_hdl->adc_ch);
+    audio_adc_del_output_handler(&adc_hdl, pair_output);
+    free(adc_mode_hdl->adc_buf);
+    adc_mode_hdl->adc_buf = NULL;
+    pair_output = NULL;
+}
+
+int xianchong_adc_pair_open(struct audio_adc_output_hdl *output, u16 sample_rate, u8 mic_gain, u8 ref_gain)
+{
+    if (!adc_mode_hdl || !output || !output->handler) {
+        return -EINVAL;
+    }
+    os_mutex_pend(&adc_owner_mutex, 0);
+    int err = -EBUSY;
+    if (pair_output || adc_mode_hdl->state || adc_hdl.channel_num) {
+        goto done;
+    }
+
+    struct adc_mic_ch *mic = &adc_mode_hdl->adc_ch;
+    // The BR28 mode driver opens MIC and LINE inputs on one shared channel handle.
+    struct adc_linein_ch *reference = (struct adc_linein_ch *)mic;
+    adc_mode_hdl->adc_buf = malloc(2 * AUDIO_ADC_IRQ_POINTS * AUDIO_ADC_BUF_NUM * sizeof(s16));
+    if (!adc_mode_hdl->adc_buf) {
+        err = -ENOMEM;
+        goto done;
+    }
+    struct audio_adc_hdl *previous_adc = mic->adc;
+    u8 previous_channels = adc_hdl.channel;
+    u8 previous_channel_num = adc_hdl.channel_num;
+    err = audio_adc_mic_open(mic, AUDIO_ADC_MIC_0, &adc_hdl);
+    if (err) {
+        // BR28 updates these fields even when another analog client owns MIC0.
+        mic->adc = previous_adc;
+        adc_hdl.channel = previous_channels;
+        adc_hdl.channel_num = previous_channel_num;
+        goto free_buffer;
+    }
+    if ((err = audio_adc_linein2_open(reference, AUDIO_ADC_LINE2, &adc_hdl)) ||
+        (err = audio_adc_mic_set_gain(mic, mic_gain)) ||
+        (err = audio_adc_linein2_set_gain(reference, ref_gain)) ||
+        (err = audio_adc_mic_set_sample_rate(mic, sample_rate)) ||
+        (err = audio_adc_mic_set_buffs(mic, adc_mode_hdl->adc_buf,
+                                       AUDIO_ADC_IRQ_POINTS * sizeof(s16), AUDIO_ADC_BUF_NUM))) {
+        goto close_channels;
+    }
+    audio_adc_add_output_handler(&adc_hdl, output);
+    err = audio_adc_mic_start(mic);
+    if (!err) {
+        pair_output = output;
+        goto done;
+    }
+    audio_adc_del_output_handler(&adc_hdl, output);
+close_channels:
+    audio_adc_mic_close(mic);
+free_buffer:
+    free(adc_mode_hdl->adc_buf);
+    adc_mode_hdl->adc_buf = NULL;
+done:
+    os_mutex_post(&adc_owner_mutex);
+    return err;
+}
+
+void xianchong_adc_pair_close(struct audio_adc_output_hdl *output)
+{
+    os_mutex_pend(&adc_owner_mutex, 0);
+    if (output && pair_output == output) {
+        close_adc_pair();
+    }
+    os_mutex_post(&adc_owner_mutex);
+}
+#endif
+
+static int audio_adc_mode_open_channels(void)
 {
     if (adc_mode_hdl == NULL) {
         printf("%s %d hdl is NULL err !\n", __func__, __LINE__);
@@ -1089,8 +1174,25 @@ static int audio_adc_mode_open(void)
     return 0;
 }
 
+static int audio_adc_mode_open(void)
+{
+#ifdef CONFIG_BOARD_XIANCHONG
+    os_mutex_pend(&adc_owner_mutex, 0);
+    if (pair_output) {
+        struct audio_adc_output_hdl *output = pair_output;
+        close_adc_pair();
+        output->handler(output->priv, NULL, 0);
+    }
+#endif
+    int ret = audio_adc_mode_open_channels();
+#ifdef CONFIG_BOARD_XIANCHONG
+    os_mutex_post(&adc_owner_mutex);
+#endif
+    return ret;
+}
+
 // force 1:强制关闭  0:判断其他通道都关闭才关闭
-static int audio_adc_mode_close(u8 force)
+static int audio_adc_mode_close_channels(u8 force)
 {
     if (adc_mode_hdl == NULL) {
         printf("%s %d hdl is NULL err !\n", __func__, __LINE__);
@@ -1125,6 +1227,18 @@ static int audio_adc_mode_close(u8 force)
         adc_mode_hdl->adc_buf = NULL;
     }
     return 0;
+}
+
+static int audio_adc_mode_close(u8 force)
+{
+#ifdef CONFIG_BOARD_XIANCHONG
+    os_mutex_pend(&adc_owner_mutex, 0);
+#endif
+    int ret = audio_adc_mode_close_channels(force);
+#ifdef CONFIG_BOARD_XIANCHONG
+    os_mutex_post(&adc_owner_mutex);
+#endif
+    return ret;
 }
 
 static int audio_adc_mode_start(void)
