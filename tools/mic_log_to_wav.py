@@ -1,4 +1,4 @@
-"""从 XCOM 日志恢复 16 kHz 的对话麦克风录音，以及同步采集的 PG8 功放回采。"""
+"""从 XCOM 日志恢复 16 kHz 的对话麦克风、PG8 功放回采和 AEC 输出录音。"""
 
 import argparse
 import codecs
@@ -8,13 +8,16 @@ import struct
 import sys
 import wave
 import zlib
+from contextlib import ExitStack
 from pathlib import Path
 
 
 RECORD = re.compile(r"\[MIC\]\s+(BEGIN|DATA|END)\b\s*(.*)")
 BEGIN = re.compile(
     r"id=(\d+) rate=(\d+) samples=(\d+)"
-    r"(?: channels=(2) order=mic0,pg8(?: tone_request_frame=(\d+) tone_ms=(\d+))?)?", re.ASCII)
+    r"(?: channels=2 order=(?P<pair>mic0,pg8)"
+    r"(?: tone_request_frame=(?P<request_frame>\d+) tone_ms=(?P<tone_ms>\d+))?"
+    r"| channels=3 order=(?P<triple>mic0,pg8,aec))?", re.ASCII)
 DATA = re.compile(r"id=(\d+) offset=(\d+) hex=([0-9a-fA-F]+)", re.ASCII)
 END = re.compile(r"id=(\d+) bytes=(\d+) crc32=([0-9a-fA-F]{8})", re.ASCII)
 SAMPLE_RATE = 16000
@@ -31,16 +34,13 @@ def log_encoding(path):
 
 def write_wav(path, pcm):
     # Reserve the filename exclusively before wave writes a header.
-    with path.open("xb") as destination:
-        try:
+    with ExitStack() as cleanup:
+        with path.open("xb") as destination:
+            cleanup.callback(path.unlink)
             with wave.open(destination, "wb") as wav:
                 wav.setparams((1, 2, SAMPLE_RATE, 0, "NONE", "not compressed"))
                 wav.writeframes(pcm)
-            destination.flush()
-        except (OSError, wave.Error, struct.error):
-            destination.close()
-            path.unlink()
-            raise
+        cleanup.pop_all()
 
 
 def levels(pcm):
@@ -68,27 +68,21 @@ def print_levels(path, pcm, windows=()):
                   f"rms={dbfs:.1f} dBFS, peak={peak}, clipped={clipped}")
 
 
-def save_capture(out_dir, name, pcm, dual, windows):
-    if not dual:
-        output = out_dir / f"{name}.wav"
-        write_wav(output, pcm)
-        print_levels(output, pcm)
-        return
-
+def save_capture(out_dir, name, pcm, tracks, windows):
     # The slice moves complete 16-bit words; their original little-endian bytes are preserved.
     words = memoryview(pcm).cast("h")
-    mic_pcm = words[0::2].tobytes()
-    ref_pcm = words[1::2].tobytes()
-    mic_path = out_dir / f"{name}-mic0.wav"
-    ref_path = out_dir / f"{name}-pg8.wav"
-    write_wav(mic_path, mic_pcm)
-    try:
-        write_wav(ref_path, ref_pcm)
-    except (OSError, wave.Error, struct.error):
-        mic_path.unlink()
-        raise
-    print_levels(mic_path, mic_pcm, windows)
-    print_levels(ref_path, ref_pcm, windows)
+    outputs = []
+    with ExitStack() as cleanup:
+        for index, track in enumerate(tracks):
+            suffix = f"-{track}" if len(tracks) > 1 else ""
+            path = out_dir / f"{name}{suffix}.wav"
+            samples = words[index::len(tracks)].tobytes()
+            write_wav(path, samples)
+            cleanup.callback(path.unlink)
+            outputs.append((path, samples))
+        cleanup.pop_all()
+    for path, samples in outputs:
+        print_levels(path, samples, windows)
 
 
 def convert(log_path, out_dir):
@@ -124,8 +118,8 @@ def convert(log_path, out_dir):
                     orphan_reported = True
                     continue
                 new_id, rate, samples = map(int, match.group(1, 2, 3))
-                channels, request_frame, tone_ms = match.group(4, 5, 6)
-                dual = channels == "2"
+                tracks = (match["pair"] or match["triple"] or "mic0").split(",")
+                request_frame, tone_ms = match.group("request_frame", "tone_ms")
                 windows = ()
                 if rate != SAMPLE_RATE or samples <= 0:
                     report(line_number, f"id={new_id} 采样率或样本数无效")
@@ -145,7 +139,7 @@ def convert(log_path, out_dir):
                                ("预计播放中段", start + duration * 2 // 5, start + duration * 4 // 5),
                                ("预计播完后", (end + samples) // 2, samples))
                 capture_id = new_id
-                expected_bytes = samples * (4 if dual else 2)
+                expected_bytes = samples * len(tracks) * 2
                 continue
 
             if capture_id is None:
@@ -177,7 +171,7 @@ def convert(log_path, out_dir):
                 if zlib.crc32(pcm) != int(crc, 16):
                     raise ValueError("CRC32 不符")
                 name = f"{log_path.stem}-mic-{sequence:03d}-id{capture_id}"
-                save_capture(out_dir, name, pcm, dual, windows)
+                save_capture(out_dir, name, pcm, tracks, windows)
                 saved += 1
             except FileExistsError as error:
                 report(line_number, f"文件已存在：{error.filename}")
