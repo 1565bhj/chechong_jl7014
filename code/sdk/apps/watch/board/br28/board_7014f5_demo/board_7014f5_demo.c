@@ -1313,6 +1313,11 @@ void board_init()
 	CHARGE_EN(0);
     CHGGO_EN(0);
     P3_PINR_CON1 = 0;
+#ifdef CONFIG_BOARD_XIANCHONG
+    // VPWR doubles as PP0. Keep the amp shut down until the DAC stream starts.
+    gpio_direction_output(TCFG_AUDIO_DAC_PA_PORT, 0);
+    puts("[SPK] HT6872 CTRL on PP0, active high\n");
+#endif
 #endif
 
     /* if (!get_charge_online_flag()) { */
