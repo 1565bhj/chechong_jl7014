@@ -33,7 +33,7 @@ static void asr_wake_word_match(const u8 *bytes, u32 count)
             } else if (app_var.goto_poweroff_flag) {
                 puts("[SPK] power-off pending; test request ignored\n");
             } else {
-                printf("[SPK] request 1kHz/250ms, volume=%u/%u\n",
+                printf("[SPK] request 1kHz/5000ms, volume=%u/%u\n",
                        (unsigned)get_tone_vol(), (unsigned)get_max_sys_vol());
                 printf("[SPK] tone request result=%d\n",
                        tone_play(TONE_XIANCHONG_SPEAKER_TEST, 1));

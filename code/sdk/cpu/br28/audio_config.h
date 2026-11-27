@@ -120,7 +120,7 @@
 #define SYS_MAX_VOL             MAX_DIG_VOL
 #define SYS_DEFAULT_VOL         0//SYS_MAX_VOL
 #ifdef CONFIG_BOARD_XIANCHONG
-#define SYS_DEFAULT_TONE_VOL    4
+#define SYS_DEFAULT_TONE_VOL    SYS_MAX_VOL
 #else
 #define SYS_DEFAULT_TONE_VOL    8
 #endif
