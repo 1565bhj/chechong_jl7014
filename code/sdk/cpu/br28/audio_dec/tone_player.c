@@ -123,7 +123,7 @@ static const struct sin_param sine_tws_max_volume[] = {
 };
 #ifdef CONFIG_BOARD_XIANCHONG
 static const struct sin_param sine_xianchong_speaker_test[] = {
-    {1000 << 9, DEFAULT_SINE_SAMPLE_RATE * 5, 0, 0},
+    {1000 << 9, DEFAULT_SINE_SAMPLE_RATE * XIANCHONG_TEST_TONE_MS / 1000, 0, 0},
 };
 #endif
 #endif
