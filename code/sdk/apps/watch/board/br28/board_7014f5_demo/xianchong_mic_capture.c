@@ -6,15 +6,15 @@
 #include "app_main.h"
 #include "audio_enc/audio_enc.h"
 #include "audio_dec/audio_dec_bt.h"
+#include "aec_user.h"
 #include "tone_player.h"
 #include "xianchong_mic_capture.h"
 
 #define MIC_RATE           16000u
 #define TONE_LEAD_MS         400u
-#define TONE_TAIL_MS         600u
-#define MIC_CAPTURE_MS     (TONE_LEAD_MS + XIANCHONG_TEST_TONE_MS + TONE_TAIL_MS)
+#define MIC_CAPTURE_MS      6000u
 #define MIC_FRAMES         (MIC_RATE * MIC_CAPTURE_MS / 1000u)
-#define MIC_CHANNELS            2u
+#define ADC_CHANNELS            2u
 #define TONE_AT_FRAME      (MIC_RATE * TONE_LEAD_MS / 1000u)
 #define MIC_GAIN               8
 #define REF_GAIN               0
@@ -22,6 +22,27 @@
 #define MIC_TICK_MS           20u
 #define MIC_EXPORT_BYTES      64u
 #define MIC_TIMING_MARGIN_MS 100u
+
+// BR28 tone.cfg has six G.729 digit prompts with ~4.3 s of encoded speech.
+static const char *speech_list[] = {
+    TONE_NUM_1, TONE_NUM_2, TONE_NUM_3, TONE_NUM_4, TONE_NUM_5, TONE_NUM_6, NULL
+};
+enum test_case { PLAY_ONLY, DOUBLE_TALK, NEAR_ONLY, QUIET, CASE_COUNT };
+static const char *const case_names[] = { "play_only", "double_talk", "near_only", "quiet" };
+static enum test_case scenario;
+
+struct export_frame {
+    s16 mic0;
+    s16 pg8;
+    s16 aec;
+};
+static struct export_frame export_frames[XIANCHONG_AEC_FRAME_SAMPLES];
+static s16 near_input[XIANCHONG_AEC_FRAME_SAMPLES];
+static s16 far_input[XIANCHONG_AEC_FRAME_SAMPLES];
+static s16 linear_output[XIANCHONG_AEC_FRAME_SAMPLES];
+_Static_assert(sizeof(struct export_frame) == 6 &&
+               MIC_FRAMES % XIANCHONG_AEC_FRAME_SAMPLES == 0 &&
+               sizeof(export_frames) % MIC_EXPORT_BYTES == 0, "unaligned AEC export");
 
 enum capture_phase { IDLE, WARMING, RECORDING, EXPORTING };
 static enum capture_phase phase;
@@ -71,7 +92,7 @@ static void mic_input(void *priv, s16 *data, int len)
 
     // The SDK reports len per channel and interleaves MIC0 then PG8 in memory.
     u32 count = MIN((u32)len / sizeof(s16), MIC_FRAMES - captured);
-    memcpy(samples + captured * MIC_CHANNELS, data, count * MIC_CHANNELS * sizeof(s16));
+    memcpy(samples + captured * ADC_CHANNELS, data, count * ADC_CHANNELS * sizeof(s16));
     captured += count;
 }
 
@@ -81,8 +102,10 @@ static void release_capture(void)
         collecting = 0;
         xianchong_adc_pair_close(&output);
         if (tone_request_frame && !tone_end_frame) {
-            tone_play_stop_by_path(TONE_XIANCHONG_SPEAKER_TEST);
+            tone_play_stop_by_path((char *)speech_list[0]);
         }
+    } else if (phase == EXPORTING) {
+        xianchong_aec_close();
     }
     phase = IDLE;
     if (timer_id) {
@@ -99,16 +122,39 @@ static void abort_capture(const char *reason)
     printf("[MIC] ABORT id=%u reason=%s\n", capture_id, reason);
 }
 
+// Process the same two raw tracks after recording. One 256-frame output block
+// stays valid across 24 serial writes, avoiding a third 192 kB capture buffer.
+static int process_export_block(u32 start_frame)
+{
+    const s16 *raw = samples + start_frame * ADC_CHANNELS;
+    for (unsigned i = 0; i < XIANCHONG_AEC_FRAME_SAMPLES; i++) {
+        export_frames[i].mic0 = near_input[i] = *raw++;
+        export_frames[i].pg8 = far_input[i] = *raw++;
+    }
+    int err = xianchong_aec_process(near_input, far_input, linear_output);
+    if (!err) {
+        for (unsigned i = 0; i < XIANCHONG_AEC_FRAME_SAMPLES; i++) {
+            export_frames[i].aec = linear_output[i];
+        }
+    }
+    return err;
+}
+
 static void export_chunk(void)
 {
     static const char hex[] = "0123456789ABCDEF";
-    const u32 total = MIC_FRAMES * MIC_CHANNELS * sizeof(s16);
-    const u8 *bytes = (const u8 *)samples;
+    const u32 total = MIC_FRAMES * sizeof(struct export_frame);
+    u32 block_offset = offset % sizeof(export_frames);
+    if (!block_offset && process_export_block(offset / sizeof(struct export_frame))) {
+        abort_capture("aec_process");
+        return;
+    }
+    const u8 *bytes = (const u8 *)export_frames + block_offset;
     char line[MIC_EXPORT_BYTES * 2 + 1];
     u32 len = MIN(MIC_EXPORT_BYTES, total - offset);
 
     for (u32 i = 0; i < len; i++) {
-        u8 value = bytes[offset + i];
+        u8 value = bytes[i];
         line[2 * i] = hex[value >> 4];
         line[2 * i + 1] = hex[value & 0xf];
         crc ^= value;
@@ -121,6 +167,7 @@ static void export_chunk(void)
     offset += len;
     if (offset == total) {
         printf("[MIC] END id=%u bytes=%u crc32=%08x\n", capture_id, total, ~crc);
+        scenario = (scenario + 1) % CASE_COUNT;
         release_capture();
     }
 }
@@ -155,8 +202,8 @@ static void capture_tick(void *priv)
 
     u32 elapsed = timer_get_ms() - started_at;
     if (phase == WARMING && elapsed >= MIC_PREPARE_MS) {
-        printf("[MIC] RECORD id=%u duration_ms=%u mic_gain=%u ref_gain=%u\n",
-               capture_id, MIC_CAPTURE_MS, (unsigned)MIC_GAIN, (unsigned)REF_GAIN);
+        printf("[MIC] RECORD id=%u case=%s duration_ms=%u mic_gain=%u ref_gain=%u\n",
+               capture_id, case_names[scenario], MIC_CAPTURE_MS, (unsigned)MIC_GAIN, (unsigned)REF_GAIN);
         started_at = timer_get_ms();
         phase = RECORDING;
         collecting = 1;
@@ -165,16 +212,15 @@ static void capture_tick(void *priv)
             abort_capture("invalid_adc_block");
         } else if (tone_interrupted) {
             abort_capture("tone_interrupted");
-        } else if (!tone_request_frame && captured >= TONE_AT_FRAME) {
+        } else if (scenario <= DOUBLE_TALK && !tone_request_frame && captured >= TONE_AT_FRAME) {
             tone_request_frame = captured;
             if (tone_request_frame > TONE_AT_FRAME + MIC_RATE / 10) {
                 abort_capture("late_tone_request");
                 return;
             }
-            int err = tone_play_with_callback_by_name(TONE_XIANCHONG_SPEAKER_TEST, 1,
-                                                       test_tone_done, (void *)capture_id);
-            printf("[MIC] TONE id=%u request_frame=%u duration_ms=%u result=%d\n",
-                   capture_id, tone_request_frame, XIANCHONG_TEST_TONE_MS, err);
+            int err = tone_play_with_callback_by_list(speech_list, 1, test_tone_done, (void *)capture_id);
+            printf("[MIC] SPEAKER id=%u digits=1-6 request_frame=%u result=%d\n",
+                   capture_id, tone_request_frame, err);
             if (err) {
                 abort_capture("tone_request");
             }
@@ -192,17 +238,28 @@ static void capture_tick(void *priv)
             }
             // The SDK can report a normal end even if decoder start failed.
             // Require a plausible interval and leave at least 100 ms of quiet tail.
-            if (tone_end_frame < tone_request_frame + MIC_RATE * (XIANCHONG_TEST_TONE_MS - 150u) / 1000u ||
-                tone_end_frame > MIC_FRAMES - MIC_RATE / 10) {
+            if (scenario <= DOUBLE_TALK &&
+                (tone_end_frame < tone_request_frame + MIC_RATE * 4 ||
+                 tone_end_frame > MIC_FRAMES - MIC_RATE / 10)) {
                 abort_capture("tone_timing");
                 return;
             }
             xianchong_adc_pair_close(&output);
+            int err = xianchong_aec_open();
+            if (err) {
+                printf("[MIC] AEC open result=%d\n", err);
+                // The ADC is already detached; no filter belongs to this session.
+                phase = IDLE;
+                abort_capture("aec_open");
+                return;
+            }
             phase = EXPORTING;
             offset = 0;
             crc = 0xffffffffu;
-            printf("[MIC] BEGIN id=%u rate=%u samples=%u channels=2 order=mic0,pg8 tone_request_frame=%u tone_ms=%u\n",
-                   capture_id, MIC_RATE, MIC_FRAMES, tone_request_frame, XIANCHONG_TEST_TONE_MS);
+            printf("[MIC] AEC id=%u case=%s end_callback_frame=%u block=%u\n",
+                   capture_id, case_names[scenario], tone_end_frame, (unsigned)XIANCHONG_AEC_FRAME_SAMPLES);
+            printf("[MIC] BEGIN id=%u rate=%u samples=%u channels=3 order=mic0,pg8,aec\n",
+                   capture_id, MIC_RATE, MIC_FRAMES);
         } else if (elapsed >= MIC_CAPTURE_MS + 500) {
             printf("[MIC] ADC timeout received=%u expected=%u\n", captured, MIC_FRAMES);
             abort_capture("adc_timeout");
@@ -224,7 +281,7 @@ void xianchong_mic_capture_request(void)
         printf("[MIC] ABORT id=%u reason=audio_busy\n", capture_id);
         return;
     }
-    samples = malloc(MIC_FRAMES * MIC_CHANNELS * sizeof(s16));
+    samples = malloc(MIC_FRAMES * ADC_CHANNELS * sizeof(s16));
     if (!samples) {
         printf("[MIC] ABORT id=%u reason=no_ram\n", capture_id);
         return;
@@ -249,7 +306,7 @@ void xianchong_mic_capture_request(void)
         abort_capture("no_timer");
         return;
     }
-    printf("[MIC] PREPARE id=%u wait_ms=%u\n", capture_id, MIC_PREPARE_MS);
+    printf("[MIC] PREPARE id=%u case=%s wait_ms=%u\n", capture_id, case_names[scenario], MIC_PREPARE_MS);
 }
 
 void xianchong_mic_capture_shutdown(void)
