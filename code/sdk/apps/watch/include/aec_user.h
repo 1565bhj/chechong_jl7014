@@ -114,6 +114,16 @@ void audio_aec_output_sel(CVP_OUTPUT_ENUM sel, u8 agc);
 */
 int audio_aec_init(u16 sample_rate);
 
+#ifdef CONFIG_BOARD_XIANCHONG
+/* Task context only. Feed consecutive 16 kHz mono frames to one session.
+ * mic and ref are synchronous ADC inputs. out is a separate frame buffer.
+ * A phone call can preempt the session; open/process return 0 on success. */
+#define XIANCHONG_AEC_FRAME_SAMPLES 256
+int xianchong_aec_open(void);
+int xianchong_aec_process(s16 *mic, s16 *ref, s16 *out);
+void xianchong_aec_close(void);
+#endif
+
 /*
 *********************************************************************
 *                  Audio AEC Open

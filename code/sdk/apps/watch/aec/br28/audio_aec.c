@@ -300,6 +300,88 @@ struct audio_aec_hdl aec_handle;
 struct audio_aec_hdl *aec_hdl = &aec_handle;
 #endif/*AEC_USER_MALLOC_ENABLE*/
 
+#ifdef CONFIG_BOARD_XIANCHONG
+/* BR28 aec.a uses this libAptFilt interface for its linear AEC stage. */
+extern int AptFilt_QueryBufSize(int filter_length, int partitions);
+extern int AptFilt_QueryTempBufSize(int filter_length, int partitions);
+extern void AptFilt_Init(void *work, int filter_length, int partitions,
+                         float convergence_db, float ref_energy_db, float dt_aggress);
+extern void AptFilt_Process(void *work, void *scratch, s16 *far, s16 *near,
+                            s16 *out, int samples);
+
+static OS_MUTEX xianchong_aec_mutex;
+static u8 *xianchong_aec_work;
+static u8 *xianchong_aec_scratch;
+
+static int xianchong_aec_mutex_init(void)
+{
+    return os_mutex_create(&xianchong_aec_mutex);
+}
+__initcall(xianchong_aec_mutex_init);
+
+static void xianchong_aec_release_locked(void)
+{
+    if (xianchong_aec_work) {
+        free(xianchong_aec_work);
+        xianchong_aec_work = NULL;
+        xianchong_aec_scratch = NULL;
+        clock_remove_set(AEC16K_CLK);
+    }
+}
+
+int xianchong_aec_open(void)
+{
+    const int filter_length = AEC_TAIL_LENGTH * 64;
+    int work_size = AptFilt_QueryBufSize(filter_length, AEC_TAIL_LENGTH);
+    int scratch_size = AptFilt_QueryTempBufSize(filter_length, AEC_TAIL_LENGTH);
+    if (work_size <= 0 || scratch_size <= 0) {
+        return -EINVAL;
+    }
+    work_size = (work_size + 3) & ~3;
+
+    os_mutex_pend(&xianchong_aec_mutex, 0);
+    int ret = -EBUSY;
+    if (!aec_hdl && !xianchong_aec_work) {
+        xianchong_aec_work = zalloc(work_size + scratch_size);
+        if (xianchong_aec_work) {
+            xianchong_aec_scratch = xianchong_aec_work + work_size;
+            clock_add_set(AEC16K_CLK);
+            /* commproc's convergence, reference floor and double-talk defaults. */
+            AptFilt_Init(xianchong_aec_work, filter_length, AEC_TAIL_LENGTH,
+                         20.f, -70.f, 1.f);
+            ret = 0;
+        } else {
+            ret = -ENOMEM;
+        }
+    }
+    os_mutex_post(&xianchong_aec_mutex);
+    return ret;
+}
+
+int xianchong_aec_process(s16 *mic, s16 *ref, s16 *out)
+{
+    if (!mic || !ref || !out || mic == out || ref == out) {
+        return -EINVAL;
+    }
+    os_mutex_pend(&xianchong_aec_mutex, 0);
+    int ret = -EBUSY;
+    if (xianchong_aec_work) {
+        AptFilt_Process(xianchong_aec_work, xianchong_aec_scratch,
+                        ref, mic, out, XIANCHONG_AEC_FRAME_SAMPLES);
+        ret = 0;
+    }
+    os_mutex_post(&xianchong_aec_mutex);
+    return ret;
+}
+
+void xianchong_aec_close(void)
+{
+    os_mutex_pend(&xianchong_aec_mutex, 0);
+    xianchong_aec_release_locked();
+    os_mutex_post(&xianchong_aec_mutex);
+}
+#endif
+
 void audio_aec_ref_start(u8 en)
 {
     if (aec_hdl) {
@@ -722,7 +804,7 @@ int audio_aec_toggle_set(u8 toggle)
 *			   数据输出回调函数
 *********************************************************************
 */
-int audio_aec_open(u16 sample_rate, s16 enablebit, int (*out_hdl)(s16 *data, u16 len))
+static int audio_aec_open_impl(u16 sample_rate, s16 enablebit, int (*out_hdl)(s16 *data, u16 len))
 {
     struct aec_s_attr *aec_param;
     printf("audio_aec_open\n");
@@ -947,6 +1029,20 @@ int audio_aec_open(u16 sample_rate, s16 enablebit, int (*out_hdl)(s16 *data, u16
     return 0;
 }
 
+int audio_aec_open(u16 sample_rate, s16 enablebit, int (*out_hdl)(s16 *data, u16 len))
+{
+#ifdef CONFIG_BOARD_XIANCHONG
+    /* Normal calls take priority, after any synchronous test frame finishes. */
+    os_mutex_pend(&xianchong_aec_mutex, 0);
+    xianchong_aec_release_locked();
+    int ret = audio_aec_open_impl(sample_rate, enablebit, out_hdl);
+    os_mutex_post(&xianchong_aec_mutex);
+    return ret;
+#else
+    return audio_aec_open_impl(sample_rate, enablebit, out_hdl);
+#endif
+}
+
 /*
 *********************************************************************
 *                  Audio AEC Init
@@ -1002,6 +1098,9 @@ void audio_aec_reboot(u8 reduce)
 */
 void audio_aec_close(void)
 {
+#ifdef CONFIG_BOARD_XIANCHONG
+    os_mutex_pend(&xianchong_aec_mutex, 0);
+#endif
     printf("audio_aec_close:%x", (u32)aec_hdl);
     if (aec_hdl) {
         aec_hdl->start = 0;
@@ -1050,6 +1149,9 @@ void audio_aec_close(void)
         aec_hdl = NULL;
         local_irq_enable();
     }
+#ifdef CONFIG_BOARD_XIANCHONG
+    os_mutex_post(&xianchong_aec_mutex);
+#endif
 }
 
 /*
