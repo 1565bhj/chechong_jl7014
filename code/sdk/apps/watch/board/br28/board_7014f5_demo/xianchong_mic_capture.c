@@ -11,6 +11,7 @@
 #include "xianchong_mic_capture.h"
 #include "xianchong_residual_echo.h"
 #include "xianchong_rt_clock.h"
+#include "xianchong_rt_cpu_clock.h"
 #include "xianchong_rt_playback.h"
 
 #define MIC_RATE           16000u
@@ -55,8 +56,9 @@ _Static_assert(sizeof(struct export_frame) == 4 && MIC_FRAMES % RT_BLOCK == 0 &&
 
 enum capture_phase { IDLE, SELF_TEST, WARMING, RECORDING, EXPORTING };
 static enum capture_phase phase;
-static u8 shutting_down, adc_open, aec_acquired, playback_active;
+static u8 shutting_down, adc_open, aec_acquired, playback_active, cpu_clock_active;
 static u32 capture_id, started_at, offset, crc;
+static u32 cpu_clock_before_hz, cpu_clock_during_hz;
 static u16 timer_id;
 static struct audio_adc_output_hdl output;
 static u32 tone_request_frame, tone_end_frame;
@@ -345,6 +347,26 @@ static void end_playback_probe(void)
     }
 }
 
+static int start_cpu_clock(void)
+{
+    if (xc_rt_cpu_clock_start(&cpu_clock_before_hz, &cpu_clock_during_hz)) {
+        return -1;
+    }
+    cpu_clock_active = 1;
+    printf("[RT] CLOCK id=%u before_hz=%u during_hz=%u request_floor_hz=96000000\n",
+           capture_id, cpu_clock_before_hz, cpu_clock_during_hz);
+    return 0;
+}
+
+static void stop_cpu_clock(void)
+{
+    if (cpu_clock_active) {
+        u32 after_hz = xc_rt_cpu_clock_stop();
+        cpu_clock_active = 0;
+        printf("[RT] CLOCK_END id=%u restored_hz=%u\n", capture_id, after_hz);
+    }
+}
+
 static void release_capture(void)
 {
     if (timer_id) {
@@ -357,6 +379,7 @@ static void release_capture(void)
         if (tone_request_frame && !tone_end_frame) {
             tone_play_stop_by_path((char *)speech_list[0]);
         }
+        stop_cpu_clock();
     } else if (phase == SELF_TEST && aec_acquired) {
         xianchong_aec_close();
         aec_acquired = 0;
@@ -527,6 +550,10 @@ static void capture_tick(void *priv)
     }
     u32 elapsed = timer_get_ms() - started_at;
     if (phase == WARMING && elapsed >= MIC_PREPARE_MS) {
+        if (start_cpu_clock()) {
+            abort_capture("cpu_clock");
+            return;
+        }
         printf("[MIC] RECORD id=%u case=%s duration_ms=%u mic_gain=%u ref_gain=%u\n",
                capture_id, case_names[scenario], MIC_CAPTURE_MS, (unsigned)MIC_GAIN, (unsigned)REF_GAIN);
         started_at = timer_get_ms();
@@ -572,6 +599,7 @@ static void capture_tick(void *priv)
             }
             stop_processing();
             end_playback_probe();
+            stop_cpu_clock();
             print_rt_summary();
             offset = 0;
             crc = 0xffffffffu;
