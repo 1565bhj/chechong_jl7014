@@ -44,7 +44,7 @@ _Static_assert(sizeof(struct export_frame) == 6 &&
                MIC_FRAMES % XIANCHONG_AEC_FRAME_SAMPLES == 0 &&
                sizeof(export_frames) % MIC_EXPORT_BYTES == 0, "unaligned AEC export");
 
-enum capture_phase { IDLE, SELF_TEST, WARMING, RECORDING, EXPORTING };
+enum capture_phase { IDLE, SELF_TEST, WARMING, RECORDING, REF_DIAG, EXPORTING };
 static enum capture_phase phase;
 static u8 shutting_down;
 static u32 capture_id;
@@ -73,6 +73,17 @@ static struct {
     } window;
 } test;
 _Static_assert(XIANCHONG_AEC_FRAME_SAMPLES % TEST_DELAY == 0, "echo delay ring");
+
+// Sum of 256 squared s16 samples at -45 dBFS, rounded up.
+#define REF_GATE_POWER 8692403u
+_Static_assert(XIANCHONG_AEC_FRAME_SAMPLES == 256, "reference gate block size");
+static struct {
+    int gain;
+    u32 frame, gate_blocks, changed, changed_total, clip_total, converged;
+    u64 ref_power, mic_power, out_power;
+    u32 last_gate_frame;
+    int main_db10, shadow_db10;
+} ref_diag;
 
 // The app_core timer owns the session; the ADC callback only copies frames.
 static volatile u8 collecting;
@@ -120,7 +131,7 @@ static void release_capture(void)
         if (tone_request_frame && !tone_end_frame) {
             tone_play_stop_by_path((char *)speech_list[0]);
         }
-    } else if (phase == EXPORTING || phase == SELF_TEST) {
+    } else if (phase == EXPORTING || phase == SELF_TEST || phase == REF_DIAG) {
         xianchong_aec_close();
     }
     phase = IDLE;
@@ -166,6 +177,91 @@ static int erle_db10(float db)
 {
     // Reserve a sentinel for a non-finite or implausible vendor metric.
     return (db >= -200.f && db <= 200.f) ? (int)(db * 10.f) : -9999;
+}
+
+// Each caller has already detached the ADC or closed the preceding AEC
+// session. A zero probe_gain starts the original three-track export at 1x.
+static void start_aec_pass(int probe_gain)
+{
+    int err = xianchong_aec_open();
+    if (err) {
+        printf("[MIC] AEC open result=%d\n", err);
+        phase = IDLE;
+        abort_capture("aec_open");
+        return;
+    }
+    if (probe_gain) {
+        phase = REF_DIAG;
+        memset(&ref_diag, 0, sizeof(ref_diag));
+        ref_diag.gain = probe_gain;
+        ref_diag.main_db10 = ref_diag.shadow_db10 = -9999;
+        printf("[AEC-REF] BEGIN id=%u gain=%d\n", capture_id, probe_gain);
+        return;
+    }
+    phase = EXPORTING;
+    offset = 0;
+    crc = 0xffffffffu;
+    printf("[MIC] AEC id=%u case=%s end_callback_frame=%u block=%u\n",
+           capture_id, case_names[scenario], tone_end_frame, (unsigned)XIANCHONG_AEC_FRAME_SAMPLES);
+    printf("[MIC] BEGIN id=%u rate=%u samples=%u channels=3 order=mic0,pg8,aec\n",
+           capture_id, MIC_RATE, MIC_FRAMES);
+}
+
+// Keep the diagnostic call frame out of the common timer's other branches.
+static __attribute__((noinline)) void reference_diag_tick(void)
+{
+    const unsigned block = XIANCHONG_AEC_FRAME_SAMPLES;
+    const s16 *raw = samples + ref_diag.frame * ADC_CHANNELS;
+    u64 ref_power = 0;
+    for (unsigned i = 0; i < block; i++) {
+        int ref = raw[2 * i + 1];
+        int scaled = ref * ref_diag.gain;
+        ref_power += ref * ref;
+        ref_diag.clip_total += scaled < -32768 || scaled > 32767;
+        far_input[i] = MAX(-32768, MIN(32767, scaled));
+        near_input[i] = raw[2 * i];
+    }
+    int gated = ref_diag.frame >= MIC_RATE * 2 && ref_diag.frame + block <= MIC_RATE * 9 / 2 &&
+                ref_power >= REF_GATE_POWER;
+    struct xianchong_aec_status status;
+    if (xianchong_aec_process_with_status(near_input, far_input, linear_output, gated ? &status : NULL)) {
+        abort_capture("aec_process");
+        return;
+    }
+    unsigned changed = 0;
+    for (unsigned i = 0; i < block; i++) {
+        int mic = raw[2 * i];
+        int out = linear_output[i];
+        changed += out != mic;
+        if (gated) {
+            ref_diag.mic_power += mic * mic;
+            ref_diag.out_power += out * out;
+        }
+    }
+    ref_diag.changed_total += changed;
+    if (gated) {
+        ref_diag.gate_blocks++;
+        ref_diag.changed += changed;
+        ref_diag.converged += status.converged != 0;
+        ref_diag.ref_power += ref_power;
+        ref_diag.last_gate_frame = ref_diag.frame;
+        ref_diag.main_db10 = erle_db10(status.main_erle_db);
+        ref_diag.shadow_db10 = erle_db10(status.shadow_erle_db);
+    }
+    ref_diag.frame += block;
+    if (ref_diag.frame != MIC_FRAMES) {
+        return;
+    }
+    unsigned gated_samples = ref_diag.gate_blocks * block;
+    unsigned divisor = gated_samples ? gated_samples : 1;
+    printf("[AEC-REF] RESULT id=%u gain=%d gate_blocks=%u raw_ref_ms=%u mic_ms=%u out_ms=%u "
+           "changed=%u changed_total=%u clip_total=%u converged=%u last_gate_frame=%u main_db10=%d shadow_db10=%d\n",
+           capture_id, ref_diag.gain, ref_diag.gate_blocks, (u32)(ref_diag.ref_power / divisor),
+           (u32)(ref_diag.mic_power / divisor), (u32)(ref_diag.out_power / divisor),
+           ref_diag.changed, ref_diag.changed_total, ref_diag.clip_total, ref_diag.converged,
+           ref_diag.last_gate_frame, ref_diag.main_db10, ref_diag.shadow_db10);
+    xianchong_aec_close();
+    start_aec_pass(ref_diag.gain == 1 ? 8 : 0);
 }
 
 static void selftest_tick(void)
@@ -293,6 +389,14 @@ static void capture_tick(void *priv)
         export_chunk();
         return;
     }
+    if (phase == REF_DIAG) {
+        if (bt_audio_is_running() || tone_get_status()) {
+            abort_capture("audio_busy");
+        } else {
+            reference_diag_tick();
+        }
+        return;
+    }
     if (adc_preempted && captured < MIC_FRAMES) {
         abort_capture("adc_preempted");
         return;
@@ -347,21 +451,7 @@ static void capture_tick(void *priv)
                 return;
             }
             xianchong_adc_pair_close(&output);
-            int err = xianchong_aec_open();
-            if (err) {
-                printf("[MIC] AEC open result=%d\n", err);
-                // The ADC is already detached; no filter belongs to this session.
-                phase = IDLE;
-                abort_capture("aec_open");
-                return;
-            }
-            phase = EXPORTING;
-            offset = 0;
-            crc = 0xffffffffu;
-            printf("[MIC] AEC id=%u case=%s end_callback_frame=%u block=%u\n",
-                   capture_id, case_names[scenario], tone_end_frame, (unsigned)XIANCHONG_AEC_FRAME_SAMPLES);
-            printf("[MIC] BEGIN id=%u rate=%u samples=%u channels=3 order=mic0,pg8,aec\n",
-                   capture_id, MIC_RATE, MIC_FRAMES);
+            start_aec_pass(scenario == PLAY_ONLY ? 1 : 0);
         } else if (elapsed >= MIC_CAPTURE_MS + 500) {
             printf("[MIC] ADC timeout received=%u expected=%u\n", captured, MIC_FRAMES);
             abort_capture("adc_timeout");
