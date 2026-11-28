@@ -1,4 +1,4 @@
-"""用两轮 JL7014 数字播报实验的 WAV 生成第一、二版残余回声抑制对照。"""
+"""用 JL7014 数字播报实验的 WAV 生成残余回声抑制试听对照。"""
 
 import argparse
 from pathlib import Path
@@ -78,6 +78,30 @@ def enhanced_gain(output_power, echo_power, mic_floor):
     return np.maximum(minimum, 1 - strength * tail / np.maximum(output_power, 1))
 
 
+def aggressive_gain(output_power, echo_power, mic_floor):
+    tail = echo_power.copy()
+    for i in range(1, len(tail)):
+        tail[i] = np.maximum(tail[i], 0.95 * tail[i - 1])
+
+    # A broadband decision also suppresses residual echo in spectral gaps.
+    frequencies = np.fft.rfftfreq(FRAME, 1 / SAMPLE_RATE)
+    band = (frequencies >= 150) & (frequencies < 4000)
+    echo = tail[:, band].sum(axis=1)
+    noise = 2 * mic_floor[band].sum() + 1
+    excess = 10 * np.log10(
+        np.maximum(output_power[:, band].sum(axis=1) / (echo + noise), 1e-10)
+    )
+    protection = np.clip(excess / 6, 0, 1)
+    for i in range(1, len(protection)):
+        protection[i] = max(protection[i], 0.96 * protection[i - 1])
+
+    # Reference energy controls the gate. With zero reference the gain is one.
+    activity = np.clip(echo / noise, 0, 1)
+    gate = 1 - activity * (1 - protection)
+    spectral = np.maximum(0.001, 1 - 8 * tail / np.maximum(output_power, 1))
+    return (0.001 + (spectral - 0.001) * gate[:, None]) ** 2
+
+
 def reconstruct(bins, gain):
     length = (len(bins) - 1) * HOP + FRAME
     output = np.zeros(length)
@@ -97,6 +121,9 @@ def main():
     parser.add_argument("board_aec", type=Path, help="本轮板端 ×8 AEC 输出")
     parser.add_argument("pg8", type=Path, help="与板端输出同轮的原始 PG8")
     parser.add_argument("output", type=Path, help="新建的上一版 / 本版试听 WAV")
+    parser.add_argument(
+        "--aggressive", action="store_true", help="生成第二版 / 强抑制第三版对照"
+    )
     args = parser.parse_args()
     try:
         ratio, mic_floor, ref_floor = calibrate(
@@ -108,6 +135,9 @@ def main():
         echo_power = np.maximum(ref_power - ref_floor, 0) * ratio
         previous = np.maximum(0.125, 1 - echo_power / np.maximum(output_power, 1))
         enhanced = enhanced_gain(output_power, echo_power, mic_floor)
+        if args.aggressive:
+            previous = enhanced
+            enhanced = aggressive_gain(output_power, echo_power, mic_floor)
         silence = bytes((3 * SAMPLE_RATE // 4) * 2)
         pcm = reconstruct(bins, previous).tobytes() + silence + reconstruct(bins, enhanced).tobytes()
         write_wav(args.output, pcm)
