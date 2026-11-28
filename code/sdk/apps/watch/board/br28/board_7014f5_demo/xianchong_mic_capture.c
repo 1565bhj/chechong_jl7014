@@ -44,7 +44,7 @@ _Static_assert(sizeof(struct export_frame) == 6 &&
                MIC_FRAMES % XIANCHONG_AEC_FRAME_SAMPLES == 0 &&
                sizeof(export_frames) % MIC_EXPORT_BYTES == 0, "unaligned AEC export");
 
-enum capture_phase { IDLE, WARMING, RECORDING, EXPORTING };
+enum capture_phase { IDLE, SELF_TEST, WARMING, RECORDING, EXPORTING };
 static enum capture_phase phase;
 static u8 shutting_down;
 static u32 capture_id;
@@ -57,6 +57,22 @@ static struct audio_adc_output_hdl output;
 static u32 tone_request_frame;
 static u32 tone_end_frame;
 static u8 tone_interrupted;
+
+// Use the first wake after boot for a known echo. One frame per timer tick keeps
+// power-key and call events responsive while using the same AEC as real captures.
+enum { TEST_DELAY = 16, WINDOW_BLOCKS = 64, ECHO_WINDOWS = 5, NEAR_WINDOWS = 2 };
+static u8 selftest_done;
+static struct {
+    u32 random;
+    s16 delay[TEST_DELAY];
+    unsigned blocks;
+    const char *echo_result;
+    struct {
+        u64 ref_power, mic_power, out_power, error_power;
+        unsigned changed, converged_blocks;
+    } window;
+} test;
+_Static_assert(XIANCHONG_AEC_FRAME_SAMPLES % TEST_DELAY == 0, "echo delay ring");
 
 // The app_core timer owns the session; the ADC callback only copies frames.
 static volatile u8 collecting;
@@ -104,7 +120,7 @@ static void release_capture(void)
         if (tone_request_frame && !tone_end_frame) {
             tone_play_stop_by_path((char *)speech_list[0]);
         }
-    } else if (phase == EXPORTING) {
+    } else if (phase == EXPORTING || phase == SELF_TEST) {
         xianchong_aec_close();
     }
     phase = IDLE;
@@ -118,8 +134,86 @@ static void release_capture(void)
 
 static void abort_capture(const char *reason)
 {
+    if (phase == SELF_TEST) {
+        printf("[AEC-TEST] ABORT reason=%s blocks=%u\n", reason, test.blocks);
+        release_capture();
+        return;
+    }
     release_capture();
     printf("[MIC] ABORT id=%u reason=%s\n", capture_id, reason);
+}
+
+// Keep the input and its power before the vendor call, whose PCM arguments
+// are mutable. Use a separate output buffer just like the microphone path.
+static void selftest_input(int echo)
+{
+    for (unsigned i = 0; i < XIANCHONG_AEC_FRAME_SAMPLES; i++) {
+        test.random = test.random * 1664525u + 1013904223u;
+        int noise = (int)(test.random >> 18) - 8192;
+        int ref = echo ? noise : 0;
+        int mic = echo ? test.delay[i % TEST_DELAY] / 2 : noise / 2;
+        test.delay[i % TEST_DELAY] = ref;
+        far_input[i] = ref;
+        near_input[i] = mic;
+        export_frames[i].mic0 = mic;
+        linear_output[i] = (s16)~mic;
+        test.window.ref_power += ref * ref;
+        test.window.mic_power += mic * mic;
+    }
+}
+
+static int erle_db10(float db)
+{
+    // Reserve a sentinel for a non-finite or implausible vendor metric.
+    return (db >= -200.f && db <= 200.f) ? (int)(db * 10.f) : -9999;
+}
+
+static void selftest_tick(void)
+{
+    const unsigned window_samples = WINDOW_BLOCKS * XIANCHONG_AEC_FRAME_SAMPLES;
+    int echo = test.blocks < ECHO_WINDOWS * WINDOW_BLOCKS;
+    struct xianchong_aec_status status;
+    selftest_input(echo);
+    if (xianchong_aec_process_with_status(near_input, far_input, linear_output, &status)) {
+        abort_capture("aec_process");
+        return;
+    }
+    for (unsigned i = 0; i < XIANCHONG_AEC_FRAME_SAMPLES; i++) {
+        int out = linear_output[i];
+        int error = out - export_frames[i].mic0;  // |synthetic mic| <= 4096
+        test.window.out_power += out * out;
+        test.window.error_power += error * error;
+        test.window.changed += error != 0;
+    }
+    test.window.converged_blocks += status.converged != 0;
+    test.blocks++;
+    if (test.blocks % WINDOW_BLOCKS) {
+        return;
+    }
+    unsigned window = test.blocks / WINDOW_BLOCKS;
+    printf("[AEC-TEST] WINDOW n=%u stage=%s ref_ms=%u mic_ms=%u out_ms=%u err_ms=%u "
+           "changed=%u converged_blocks=%u main_db10=%d shadow_db10=%d\n",
+           window, echo ? "echo" : "near", (unsigned)(test.window.ref_power / window_samples),
+           (unsigned)(test.window.mic_power / window_samples), (unsigned)(test.window.out_power / window_samples),
+           (unsigned)(test.window.error_power / window_samples), test.window.changed,
+           test.window.converged_blocks, erle_db10(status.main_erle_db), erle_db10(status.shadow_erle_db));
+
+    if (window == ECHO_WINDOWS) {
+        test.echo_result = "weak";
+        if (!test.window.changed) {
+            test.echo_result = "unchanged";
+        } else if (test.window.out_power * 4 <= test.window.mic_power) {
+            test.echo_result = "attenuated";
+        }
+    }
+    if (window == ECHO_WINDOWS + NEAR_WINDOWS) {
+        const char *near_result = test.window.error_power * 100 <= test.window.mic_power ? "preserved" : "altered";
+        printf("[AEC-TEST] END echo=%s near=%s blocks=%u\n", test.echo_result, near_result, test.blocks);
+        selftest_done = 1;
+        release_capture();
+        return;
+    }
+    memset(&test.window, 0, sizeof(test.window));
 }
 
 // Process the same two raw tracks after recording. One 256-frame output block
@@ -185,6 +279,14 @@ static void capture_tick(void *priv)
 {
     if (app_var.goto_poweroff_flag) {
         xianchong_mic_capture_shutdown();
+        return;
+    }
+    if (phase == SELF_TEST) {
+        if (bt_audio_is_running() || tone_get_status()) {
+            abort_capture("audio_busy");
+        } else {
+            selftest_tick();
+        }
         return;
     }
     if (phase == EXPORTING) {
@@ -273,7 +375,33 @@ void xianchong_mic_capture_request(void)
         return;
     }
     if (phase != IDLE) {
-        printf("[MIC] busy id=%u\n", capture_id);
+        if (phase == SELF_TEST) {
+            puts("[AEC-TEST] busy\n");
+        } else {
+            printf("[MIC] busy id=%u\n", capture_id);
+        }
+        return;
+    }
+    if (!selftest_done) {
+        if (bt_audio_is_running() || tone_get_status()) {
+            puts("[AEC-TEST] ABORT reason=audio_busy blocks=0\n");
+            return;
+        }
+        int err = xianchong_aec_open();
+        if (err) {
+            printf("[AEC-TEST] ABORT reason=aec_open result=%d blocks=0\n", err);
+            return;
+        }
+        memset(&test, 0, sizeof(test));
+        test.random = 1;
+        phase = SELF_TEST;
+        timer_id = sys_timer_add(NULL, capture_tick, MIC_TICK_MS);
+        if (!timer_id) {
+            abort_capture("no_timer");
+            return;
+        }
+        printf("[AEC-TEST] BEGIN rate=%u block=%u delay_samples=%u gain=1/2 window_blocks=%u\n",
+               MIC_RATE, (unsigned)XIANCHONG_AEC_FRAME_SAMPLES, (unsigned)TEST_DELAY, (unsigned)WINDOW_BLOCKS);
         return;
     }
     capture_id++;
