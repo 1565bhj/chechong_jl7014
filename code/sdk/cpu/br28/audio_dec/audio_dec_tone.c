@@ -371,6 +371,11 @@ void xc_rt_playback_begin(void)
     AUDIO_WAY_POST();
 }
 
+int xc_rt_playback_is_active(void)
+{
+    return xc_playback_enabled;
+}
+
 void xc_rt_playback_end(struct xc_rt_playback_stats *stats)
 {
     if (!xc_playback_enabled && !stats) {

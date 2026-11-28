@@ -9,6 +9,9 @@
 
 #include "audio_dec.h"
 #include "audio_way.h"
+#ifdef CONFIG_BOARD_XIANCHONG
+#include "board_7014f5_demo/xianchong_rt_playback.h"
+#endif
 
 #include "application/audio_output_dac.h"
 #include "application/audio_dig_vol.h"
@@ -425,6 +428,12 @@ void audio_fade_in_fade_out(u8 left_gain, u8 right_gain, u8 fade)
     audio_way_set_analog_gain(AUDIO_OUT_WAY_TYPE, SOUND_CHMAP_FL | SOUND_CHMAP_FR, analog_vol);
     audio_way_set_digital_gain(AUDIO_OUT_WAY_TYPE, SOUND_CHMAP_FL, __this->digital_volume);
     audio_way_set_digital_gain(AUDIO_OUT_WAY_TYPE, SOUND_CHMAP_FR, __this->digital_volume_r);
+#ifdef CONFIG_BOARD_XIANCHONG
+    // Measure digit transitions at 115200 baud without this UART write.
+    if (xc_rt_playback_is_active()) {
+        return;
+    }
+#endif
     printf(">>> A:%d DL:%d DR:%d\n", analog_vol, __this->digital_volume, __this->digital_volume_r);
 #else
     audio_vol_set(left_gain, right_gain, fade);

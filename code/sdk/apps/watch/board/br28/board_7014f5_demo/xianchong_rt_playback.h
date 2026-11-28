@@ -30,6 +30,7 @@ u32 xc_rt_capture_time_us(void);
 
 // Task context. An empty poll samples the DAC before new PCM within one file.
 void xc_rt_playback_begin(void);
+int xc_rt_playback_is_active(void);
 void xc_rt_playback_end(struct xc_rt_playback_stats *stats);
 
 #endif
