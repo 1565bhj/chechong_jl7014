@@ -102,6 +102,13 @@ static struct {
 } test;
 _Static_assert(XIANCHONG_AEC_FRAME_SAMPLES % TEST_DELAY == 0, "echo delay ring");
 
+// The playback probe is armed after the first ADC block and disarmed before
+// the next session. Its event times use that first block as time zero.
+u32 xc_rt_capture_time_us(void)
+{
+    return xc_rt_clock_us() - rt.first_us;
+}
+
 static unsigned captured_frames(void)
 {
     spin_lock(&rt_lock);
