@@ -78,7 +78,38 @@ def enhanced_gain(output_power, echo_power, mic_floor):
     return np.maximum(minimum, 1 - strength * tail / np.maximum(output_power, 1))
 
 
-def aggressive_gain(output_power, echo_power, mic_floor):
+def protect_speech_ending(gain, output_power, tail, mic_floor, excess, frequencies):
+    # Three consecutive 8 ms hops confirm local speech. For one second after
+    # confirmation, weaker syllables can still qualify in individual bands.
+    hop_seconds = HOP / SAMPLE_RATE
+    age = float("inf")
+    strong_hops = 0
+    weight = 0.0
+    phrase = np.empty(len(excess))
+    for i, level in enumerate(excess):
+        strong_hops = strong_hops + 1 if level >= 6 else 0
+        age = 0.0 if strong_hops >= 3 else age + hop_seconds
+        target = np.clip((1.12 - age) / 0.12, 0, 1)
+        weight = min(weight + 0.25, target)
+        phrase[i] = weight
+
+    # Only restore bins with evidence above both estimated echo and room noise.
+    clean_gain = np.maximum(0, 1 - 2 * tail / np.maximum(output_power, 1)) ** 2
+    edges = (150, 350, 600, 1000, 1500, 2500, 4000)
+    for low, high in zip(edges, edges[1:]):
+        band = (frequencies >= low) & (frequencies < high)
+        observed = output_power[:, band].sum(axis=1)
+        expected = tail[:, band].sum(axis=1) + 2 * mic_floor[band].sum() + 1
+        band_excess = 10 * np.log10(np.maximum(observed / expected, 1e-10))
+        support = np.clip((band_excess + 1) / 4, 0, 1)
+        for i in range(1, len(support)):
+            support[i] = max(support[i], 0.86 * support[i - 1])
+        recovery = np.maximum(clean_gain[:, band] - gain[:, band], 0)
+        gain[:, band] += (phrase * support)[:, None] * recovery
+    return gain
+
+
+def aggressive_gain(output_power, echo_power, mic_floor, *, protect_endings=False):
     tail = echo_power.copy()
     for i in range(1, len(tail)):
         tail[i] = np.maximum(tail[i], 0.95 * tail[i - 1])
@@ -99,7 +130,10 @@ def aggressive_gain(output_power, echo_power, mic_floor):
     activity = np.clip(echo / noise, 0, 1)
     gate = 1 - activity * (1 - protection)
     spectral = np.maximum(0.001, 1 - 8 * tail / np.maximum(output_power, 1))
-    return (0.001 + (spectral - 0.001) * gate[:, None]) ** 2
+    gain = (0.001 + (spectral - 0.001) * gate[:, None]) ** 2
+    if protect_endings:
+        return protect_speech_ending(gain, output_power, tail, mic_floor, excess, frequencies)
+    return gain
 
 
 def reconstruct(bins, gain):
@@ -121,8 +155,12 @@ def main():
     parser.add_argument("board_aec", type=Path, help="本轮板端 ×8 AEC 输出")
     parser.add_argument("pg8", type=Path, help="与板端输出同轮的原始 PG8")
     parser.add_argument("output", type=Path, help="新建的上一版 / 本版试听 WAV")
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
         "--aggressive", action="store_true", help="生成第二版 / 强抑制第三版对照"
+    )
+    mode.add_argument(
+        "--protect-endings", action="store_true", help="生成强抑制第三版 / 句尾保护第四版对照"
     )
     args = parser.parse_args()
     try:
@@ -133,11 +171,15 @@ def main():
         output_power = smoothed_power(bins)
         ref_power = smoothed_power(spectrum(read_capture(args.pg8)))
         echo_power = np.maximum(ref_power - ref_floor, 0) * ratio
-        previous = np.maximum(0.125, 1 - echo_power / np.maximum(output_power, 1))
-        enhanced = enhanced_gain(output_power, echo_power, mic_floor)
-        if args.aggressive:
-            previous = enhanced
+        if args.protect_endings:
+            previous = aggressive_gain(output_power, echo_power, mic_floor)
+            enhanced = aggressive_gain(output_power, echo_power, mic_floor, protect_endings=True)
+        elif args.aggressive:
+            previous = enhanced_gain(output_power, echo_power, mic_floor)
             enhanced = aggressive_gain(output_power, echo_power, mic_floor)
+        else:
+            previous = np.maximum(0.125, 1 - echo_power / np.maximum(output_power, 1))
+            enhanced = enhanced_gain(output_power, echo_power, mic_floor)
         silence = bytes((3 * SAMPLE_RATE // 4) * 2)
         pcm = reconstruct(bins, previous).tobytes() + silence + reconstruct(bins, enhanced).tobytes()
         write_wav(args.output, pcm)
