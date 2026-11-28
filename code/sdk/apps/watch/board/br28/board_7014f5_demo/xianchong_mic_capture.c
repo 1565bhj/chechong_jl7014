@@ -18,6 +18,7 @@
 #define TONE_AT_FRAME      (MIC_RATE * TONE_LEAD_MS / 1000u)
 #define MIC_GAIN               8
 #define REF_GAIN               0
+#define AEC_EXPORT_REF_GAIN    8
 #define MIC_PREPARE_MS      1000u
 #define MIC_TICK_MS           20u
 #define MIC_EXPORT_BYTES      64u
@@ -52,6 +53,8 @@ static u16 timer_id;
 static u32 started_at;
 static u32 offset;
 static u32 crc;
+static u32 export_ref_clipped;
+static u32 export_aec_changed;
 static s16 *samples;
 static struct audio_adc_output_hdl output;
 static u32 tone_request_frame;
@@ -180,7 +183,7 @@ static int erle_db10(float db)
 }
 
 // Each caller has already detached the ADC or closed the preceding AEC
-// session. A zero probe_gain starts the original three-track export at 1x.
+// session. A zero probe_gain starts a fresh session for three-track export.
 static void start_aec_pass(int probe_gain)
 {
     int err = xianchong_aec_open();
@@ -201,10 +204,19 @@ static void start_aec_pass(int probe_gain)
     phase = EXPORTING;
     offset = 0;
     crc = 0xffffffffu;
+    export_ref_clipped = 0;
+    export_aec_changed = 0;
     printf("[MIC] AEC id=%u case=%s end_callback_frame=%u block=%u\n",
            capture_id, case_names[scenario], tone_end_frame, (unsigned)XIANCHONG_AEC_FRAME_SAMPLES);
-    printf("[MIC] BEGIN id=%u rate=%u samples=%u channels=3 order=mic0,pg8,aec\n",
-           capture_id, MIC_RATE, MIC_FRAMES);
+    printf("[MIC] BEGIN id=%u rate=%u samples=%u channels=3 order=mic0,pg8,aec aec_ref_gain=%u\n",
+           capture_id, MIC_RATE, MIC_FRAMES, (unsigned)AEC_EXPORT_REF_GAIN);
+}
+
+static s16 scale_aec_reference(int raw, int gain, u32 *clipped)
+{
+    int scaled = raw * gain;
+    *clipped += scaled < -32768 || scaled > 32767;
+    return MAX(-32768, MIN(32767, scaled));
 }
 
 // Keep the diagnostic call frame out of the common timer's other branches.
@@ -215,10 +227,8 @@ static __attribute__((noinline)) void reference_diag_tick(void)
     u64 ref_power = 0;
     for (unsigned i = 0; i < block; i++) {
         int ref = raw[2 * i + 1];
-        int scaled = ref * ref_diag.gain;
         ref_power += ref * ref;
-        ref_diag.clip_total += scaled < -32768 || scaled > 32767;
-        far_input[i] = MAX(-32768, MIN(32767, scaled));
+        far_input[i] = scale_aec_reference(ref, ref_diag.gain, &ref_diag.clip_total);
         near_input[i] = raw[2 * i];
     }
     int gated = ref_diag.frame >= MIC_RATE * 2 && ref_diag.frame + block <= MIC_RATE * 9 / 2 &&
@@ -261,7 +271,7 @@ static __attribute__((noinline)) void reference_diag_tick(void)
            ref_diag.changed, ref_diag.changed_total, ref_diag.clip_total, ref_diag.converged,
            ref_diag.last_gate_frame, ref_diag.main_db10, ref_diag.shadow_db10);
     xianchong_aec_close();
-    start_aec_pass(ref_diag.gain == 1 ? 8 : 0);
+    start_aec_pass(ref_diag.gain == 1 ? AEC_EXPORT_REF_GAIN : 0);
 }
 
 static void selftest_tick(void)
@@ -319,12 +329,14 @@ static int process_export_block(u32 start_frame)
     const s16 *raw = samples + start_frame * ADC_CHANNELS;
     for (unsigned i = 0; i < XIANCHONG_AEC_FRAME_SAMPLES; i++) {
         export_frames[i].mic0 = near_input[i] = *raw++;
-        export_frames[i].pg8 = far_input[i] = *raw++;
+        export_frames[i].pg8 = *raw++;
+        far_input[i] = scale_aec_reference(export_frames[i].pg8, AEC_EXPORT_REF_GAIN, &export_ref_clipped);
     }
     int err = xianchong_aec_process(near_input, far_input, linear_output);
     if (!err) {
         for (unsigned i = 0; i < XIANCHONG_AEC_FRAME_SAMPLES; i++) {
             export_frames[i].aec = linear_output[i];
+            export_aec_changed += linear_output[i] != export_frames[i].mic0;
         }
     }
     return err;
@@ -356,6 +368,8 @@ static void export_chunk(void)
     printf("[MIC] DATA id=%u offset=%u hex=%s\n", capture_id, offset, line);
     offset += len;
     if (offset == total) {
+        printf("[MIC] REF id=%u aec_ref_gain=%u clip_total=%u changed_total=%u\n",
+               capture_id, (unsigned)AEC_EXPORT_REF_GAIN, export_ref_clipped, export_aec_changed);
         printf("[MIC] END id=%u bytes=%u crc32=%08x\n", capture_id, total, ~crc);
         scenario = (scenario + 1) % CASE_COUNT;
         release_capture();
