@@ -9,6 +9,7 @@
 #include "aec_user.h"
 #include "tone_player.h"
 #include "xianchong_mic_capture.h"
+#include "xianchong_residual_echo.h"
 
 #define MIC_RATE           16000u
 #define TONE_LEAD_MS         400u
@@ -41,9 +42,12 @@ static struct export_frame export_frames[XIANCHONG_AEC_FRAME_SAMPLES];
 static s16 near_input[XIANCHONG_AEC_FRAME_SAMPLES];
 static s16 far_input[XIANCHONG_AEC_FRAME_SAMPLES];
 static s16 linear_output[XIANCHONG_AEC_FRAME_SAMPLES];
+#define EXPORT_HOP_BYTES   (XC_RESIDUAL_HOP * sizeof(struct export_frame))
 _Static_assert(sizeof(struct export_frame) == 6 &&
                MIC_FRAMES % XIANCHONG_AEC_FRAME_SAMPLES == 0 &&
-               sizeof(export_frames) % MIC_EXPORT_BYTES == 0, "unaligned AEC export");
+               XIANCHONG_AEC_FRAME_SAMPLES % XC_RESIDUAL_HOP == 0 &&
+               XC_RESIDUAL_DELAY % XC_RESIDUAL_HOP == 0 &&
+               EXPORT_HOP_BYTES % MIC_EXPORT_BYTES == 0, "unaligned AEC export");
 
 enum capture_phase { IDLE, SELF_TEST, WARMING, RECORDING, REF_DIAG, EXPORTING };
 static enum capture_phase phase;
@@ -55,6 +59,8 @@ static u32 offset;
 static u32 crc;
 static u32 export_ref_clipped;
 static u32 export_aec_changed;
+static void *residual_state;
+static u32 residual_input_frame, residual_compute_ms, residual_max_hop_ms;
 static s16 *samples;
 static struct audio_adc_output_hdl output;
 static u32 tone_request_frame;
@@ -144,6 +150,8 @@ static void release_capture(void)
     }
     free(samples);
     samples = NULL;
+    free(residual_state);
+    residual_state = NULL;
 }
 
 static void abort_capture(const char *reason)
@@ -202,13 +210,24 @@ static void start_aec_pass(int probe_gain)
         return;
     }
     phase = EXPORTING;
+    unsigned state_bytes = xc_residual_bytes();
+    residual_state = malloc(state_bytes);
+    if (!residual_state) {
+        printf("[MIC] RES id=%u state_bytes=%u\n", capture_id, state_bytes);
+        abort_capture("residual_no_ram");
+        return;
+    }
+    xc_residual_init(residual_state);
+    residual_input_frame = residual_compute_ms = residual_max_hop_ms = 0;
     offset = 0;
     crc = 0xffffffffu;
     export_ref_clipped = 0;
     export_aec_changed = 0;
     printf("[MIC] AEC id=%u case=%s end_callback_frame=%u block=%u\n",
            capture_id, case_names[scenario], tone_end_frame, (unsigned)XIANCHONG_AEC_FRAME_SAMPLES);
-    printf("[MIC] BEGIN id=%u rate=%u samples=%u channels=3 order=mic0,pg8,aec aec_ref_gain=%u\n",
+    printf("[MIC] RES id=%u postfilter=v4 hop=%u delay=%u state_bytes=%u\n",
+           capture_id, (unsigned)XC_RESIDUAL_HOP, (unsigned)XC_RESIDUAL_DELAY, state_bytes);
+    printf("[MIC] BEGIN id=%u rate=%u samples=%u channels=3 order=mic0,pg8,aec aec_ref_gain=%u postfilter=v4\n",
            capture_id, MIC_RATE, MIC_FRAMES, (unsigned)AEC_EXPORT_REF_GAIN);
 }
 
@@ -322,34 +341,68 @@ static void selftest_tick(void)
     memset(&test.window, 0, sizeof(test.window));
 }
 
-// Process the same two raw tracks after recording. One 256-frame output block
-// stays valid across 24 serial writes, avoiding a third 192 kB capture buffer.
-static int process_export_block(u32 start_frame)
+// Each vendor call consumes a full block; preserve its output across V4 hops.
+static int process_linear_block(u32 start_frame)
 {
     const s16 *raw = samples + start_frame * ADC_CHANNELS;
     for (unsigned i = 0; i < XIANCHONG_AEC_FRAME_SAMPLES; i++) {
-        export_frames[i].mic0 = near_input[i] = *raw++;
-        export_frames[i].pg8 = *raw++;
-        far_input[i] = scale_aec_reference(export_frames[i].pg8, AEC_EXPORT_REF_GAIN, &export_ref_clipped);
+        near_input[i] = *raw++;
+        far_input[i] = scale_aec_reference(*raw++, AEC_EXPORT_REF_GAIN, &export_ref_clipped);
     }
-    int err = xianchong_aec_process(near_input, far_input, linear_output);
-    if (!err) {
-        for (unsigned i = 0; i < XIANCHONG_AEC_FRAME_SAMPLES; i++) {
-            export_frames[i].aec = linear_output[i];
-            export_aec_changed += linear_output[i] != export_frames[i].mic0;
+    return xianchong_aec_process(near_input, far_input, linear_output);
+}
+
+// One hop per app_core tick. Keep the ADC pair intact so the delayed output
+// and raw track samples can be exported at the same original sample index.
+static int prepare_export_hop(void)
+{
+    u32 start = residual_input_frame;
+    const s16 *linear = NULL;
+    const s16 *reference = NULL;
+    if (start < MIC_FRAMES) {
+        unsigned within_block = start % XIANCHONG_AEC_FRAME_SAMPLES;
+        if (!within_block && process_linear_block(start)) {
+            return -1;
         }
+        for (unsigned i = 0; i < XC_RESIDUAL_HOP; i++) {
+            near_input[i] = samples[(start + i) * ADC_CHANNELS + 1];
+        }
+        reference = near_input;
+        linear = linear_output + within_block;
     }
-    return err;
+    u32 begin = timer_get_ms();
+    xc_residual_process(residual_state, linear, reference, far_input);
+    u32 elapsed = timer_get_ms() - begin;
+    residual_compute_ms += elapsed;
+    residual_max_hop_ms = MAX(residual_max_hop_ms, elapsed);
+    residual_input_frame += XC_RESIDUAL_HOP;
+    if (start < XC_RESIDUAL_DELAY) {
+        return 0;
+    }
+    const s16 *raw = samples + (start - XC_RESIDUAL_DELAY) * ADC_CHANNELS;
+    for (unsigned i = 0; i < XC_RESIDUAL_HOP; i++) {
+        export_frames[i].mic0 = *raw++;
+        export_frames[i].pg8 = *raw++;
+        export_frames[i].aec = far_input[i];
+        export_aec_changed += far_input[i] != export_frames[i].mic0;
+    }
+    return 1;
 }
 
 static void export_chunk(void)
 {
     static const char hex[] = "0123456789ABCDEF";
     const u32 total = MIC_FRAMES * sizeof(struct export_frame);
-    u32 block_offset = offset % sizeof(export_frames);
-    if (!block_offset && process_export_block(offset / sizeof(struct export_frame))) {
-        abort_capture("aec_process");
-        return;
+    u32 block_offset = offset % EXPORT_HOP_BYTES;
+    if (!block_offset) {
+        int ready = prepare_export_hop();
+        if (ready < 0) {
+            abort_capture("aec_process");
+            return;
+        }
+        if (!ready) {
+            return;
+        }
     }
     const u8 *bytes = (const u8 *)export_frames + block_offset;
     char line[MIC_EXPORT_BYTES * 2 + 1];
@@ -368,6 +421,9 @@ static void export_chunk(void)
     printf("[MIC] DATA id=%u offset=%u hex=%s\n", capture_id, offset, line);
     offset += len;
     if (offset == total) {
+        printf("[MIC] RES END id=%u postfilter=v4 hops=%u compute_ms=%u max_hop_ms=%u\n",
+               capture_id, residual_input_frame / (unsigned)XC_RESIDUAL_HOP,
+               residual_compute_ms, residual_max_hop_ms);
         printf("[MIC] REF id=%u aec_ref_gain=%u clip_total=%u changed_total=%u\n",
                capture_id, (unsigned)AEC_EXPORT_REF_GAIN, export_ref_clipped, export_aec_changed);
         printf("[MIC] END id=%u bytes=%u crc32=%08x\n", capture_id, total, ~crc);
