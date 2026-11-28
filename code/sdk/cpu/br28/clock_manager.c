@@ -177,6 +177,10 @@ const struct clock_type  clock_enum[] = {
     {AI_SPEECH_CLK, (120),	"AI_SPEECH_CLK"   },
     {SMARTBOX_ACTION_CLK, (160),	"SMARTBOX_ACTION_CLK"   },
 
+#ifdef CONFIG_BOARD_XIANCHONG
+    {XIANCHONG_RT_CLK, (96),	"XIANCHONG_RT_CLK" },
+#endif
+
 #ifdef CONFIG_ADAPTER_ENABLE
     {ADAPTER_PROCESS_CLK, (64),	"ADAPTER_PROCESS_CLK"   },
 #endif
