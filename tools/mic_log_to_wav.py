@@ -17,7 +17,7 @@ BEGIN = re.compile(
     r"id=(\d+) rate=(\d+) samples=(\d+)"
     r"(?: channels=2 order=(?P<pair>mic0,pg8)"
     r"(?: tone_request_frame=(?P<request_frame>\d+) tone_ms=(?P<tone_ms>\d+))?"
-    r"| channels=3 order=(?P<triple>mic0,pg8,aec))?", re.ASCII)
+    r"| channels=3 order=(?P<triple>mic0,pg8,aec)(?: aec_ref_gain=(?P<ref_gain>8))?)?", re.ASCII)
 DATA = re.compile(r"id=(\d+) offset=(\d+) hex=([0-9a-fA-F]+)", re.ASCII)
 END = re.compile(r"id=(\d+) bytes=(\d+) crc32=([0-9a-fA-F]{8})", re.ASCII)
 SAMPLE_RATE = 16000
@@ -119,6 +119,8 @@ def convert(log_path, out_dir):
                     continue
                 new_id, rate, samples = map(int, match.group(1, 2, 3))
                 tracks = (match["pair"] or match["triple"] or "mic0").split(",")
+                if match["ref_gain"]:
+                    tracks[-1] = f"aec-refx{match['ref_gain']}"
                 request_frame, tone_ms = match.group("request_frame", "tone_ms")
                 windows = ()
                 if rate != SAMPLE_RATE or samples <= 0:
