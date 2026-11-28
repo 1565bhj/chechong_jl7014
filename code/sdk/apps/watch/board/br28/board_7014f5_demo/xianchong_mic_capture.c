@@ -405,7 +405,8 @@ static void export_chunk(void)
         }
     }
     const u8 *bytes = (const u8 *)export_frames + block_offset;
-    char line[MIC_EXPORT_BYTES * 2 + 1];
+    // The app_core timer owns this buffer for the synchronous log write.
+    static char line[MIC_EXPORT_BYTES * 2 + 1];
     u32 len = MIN(MIC_EXPORT_BYTES, total - offset);
 
     for (u32 i = 0; i < len; i++) {
