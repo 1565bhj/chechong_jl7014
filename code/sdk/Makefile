@@ -1395,6 +1395,11 @@ $(OUT_ELF): $(OBJS)
 endif
 
 
+# The live 16 kHz residual echo kernel runs twice per 16 ms ADC block.
+# Optimize this board-local hot path for execution time; keep the vendor SDK
+# size-optimized.
+$(BUILD_DIR)/apps/watch/board/br28/board_7014f5_demo/xianchong_residual_echo.c.o: CFLAGS += -O2
+
 $(BUILD_DIR)/%.c.o : %.c
 	$(info +CC $<)
 	$(QUITE) $(MKDIR) $(@D)
