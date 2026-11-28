@@ -272,7 +272,9 @@ static int prepare_worker(void)
             os_sem_del(&work_ready, 0);
             return -1;
         }
-        if (os_task_create(capture_worker, NULL, 2, 1024, 0, "xc_rt_aec")) {
+        // app_core is priority 1. Keep this worker at the same priority so
+        // equal-priority time slicing can run the tone-launch timer callback.
+        if (os_task_create(capture_worker, NULL, 1, 1024, 0, "xc_rt_aec")) {
             os_sem_del(&worker_idle, 0);
             os_sem_del(&work_ready, 0);
             return -1;
