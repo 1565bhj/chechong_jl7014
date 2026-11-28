@@ -50,11 +50,18 @@ struct adc_block {
     s16 pair[RT_BLOCK * ADC_CHANNELS];
     u32 arrival_us;
 };
+struct processing_times {
+    u32 linear_us, v4_us[2];
+};
+struct slow_block {
+    u32 block, arrival_us, wait_us, response_us;
+    struct processing_times processing;
+};
 _Static_assert(sizeof(struct export_frame) == 4 && MIC_FRAMES % RT_BLOCK == 0 &&
                RT_BLOCK == XC_RESIDUAL_HOP * 2 && XC_RESIDUAL_DELAY % XC_RESIDUAL_HOP == 0,
                "real-time block and delay alignment");
 
-enum capture_phase { IDLE, SELF_TEST, WARMING, RECORDING, EXPORTING };
+enum capture_phase { IDLE, SELF_TEST, WARMING, RECORDING, REPORTING, EXPORTING };
 static enum capture_phase phase;
 static u8 shutting_down, adc_open, aec_acquired, playback_active, cpu_clock_active;
 static u32 capture_id, started_at, offset, crc;
@@ -67,6 +74,9 @@ static struct xc_rt_playback_stats playback;
 static struct export_frame *samples;
 static void *residual_state;
 static struct adc_block *fifo;
+static struct slow_block *slow_blocks;
+static unsigned slow_cursor;
+static const char *report_error;
 static s16 near_input[RT_BLOCK], far_input[RT_BLOCK], linear_output[RT_BLOCK];
 static s16 test_mic[RT_BLOCK];
 
@@ -79,7 +89,7 @@ static struct {
     unsigned received, queued, completed, dropped, peak_pending;
     u32 first_us, last_us, first_ms, last_ms, max_adc_gap_us, long_gaps;
     u32 block_total_us, block_max_us, block_over_budget;
-    u32 response_max_us, deadline_misses;
+    u32 response_max_us, deadline_misses, slow_count;
     u32 hop_total_us, hop_max_us, hop_over_budget, live_hops, flush_hops;
     u32 clipped, changed, ref_peak, active_ref_blocks;
     const char *error;
@@ -161,7 +171,7 @@ static void mic_input(void *priv, s16 *data, int len)
     spin_unlock(&rt_lock);
 }
 
-static void residual_hop(u32 start, const s16 *linear, const s16 *reference)
+static u32 residual_hop(u32 start, const s16 *linear, const s16 *reference)
 {
     u32 begin = xc_rt_clock_us();
     xc_residual_process(residual_state, linear, reference, far_input);
@@ -181,9 +191,10 @@ static void residual_hop(u32 start, const s16 *linear, const s16 *reference)
             rt.changed += aligned[i].mic0 != far_input[i];
         }
     }
+    return elapsed;
 }
 
-static int process_block(const struct adc_block *input, unsigned start)
+static int process_block(const struct adc_block *input, unsigned start, struct processing_times *times)
 {
     // -45 dBFS over one 256-sample block. Stop summing once it qualifies.
     const u32 gate_power = 8692403u;
@@ -200,7 +211,10 @@ static int process_block(const struct adc_block *input, unsigned start)
         far_input[i] = MAX(-32768, MIN(32767, scaled));
     }
     rt.active_ref_blocks += ref_power >= gate_power;
-    if (xianchong_aec_process(near_input, far_input, linear_output)) {
+    u32 begin = xc_rt_clock_us();
+    int err = xianchong_aec_process(near_input, far_input, linear_output);
+    times->linear_us = xc_rt_clock_us() - begin;
+    if (err) {
         return -1;
     }
     // The vendor AEC can mutate both inputs. Supply the unscaled, original
@@ -209,7 +223,7 @@ static int process_block(const struct adc_block *input, unsigned start)
         near_input[i] = input->pair[2 * i + 1];
     }
     for (unsigned hop = 0; hop < RT_BLOCK; hop += XC_RESIDUAL_HOP) {
-        residual_hop(start + hop, linear_output + hop, near_input + hop);
+        times->v4_us[hop / XC_RESIDUAL_HOP] = residual_hop(start + hop, linear_output + hop, near_input + hop);
     }
     return 0;
 }
@@ -239,11 +253,22 @@ static void capture_worker(void *priv)
         spin_unlock(&rt_lock);
         wait = 0;
 
+        struct processing_times times;
         u32 begin = xc_rt_clock_us();
-        int err = process_block(input, index * RT_BLOCK);
+        int err = process_block(input, index * RT_BLOCK, &times);
         u32 end = xc_rt_clock_us();
         u32 cost = end - begin;
         u32 response = end - input->arrival_us;
+        if (!err && (response > BLOCK_US || times.v4_us[0] > HOP_US || times.v4_us[1] > HOP_US)) {
+            // This worker owns the slot until completed advances. At most one
+            // entry per captured block, including blocks delayed only in FIFO.
+            struct slow_block *slow = &slow_blocks[rt.slow_count++];
+            slow->block = index;
+            slow->arrival_us = input->arrival_us - rt.first_us;
+            slow->wait_us = begin - input->arrival_us;
+            slow->response_us = response;
+            slow->processing = times;
+        }
         spin_lock(&rt_lock);
         if (err) {
             if (!rt.error) {
@@ -338,11 +363,17 @@ static void print_rt_summary(void)
     printf("[RT] V4 id=%u live_hops=%u flush_hops=%u budget_us=%u total_us=%u max_us=%u over=%u\n",
            capture_id, rt.live_hops, rt.flush_hops, (unsigned)HOP_US, rt.hop_total_us,
            rt.hop_max_us, rt.hop_over_budget);
+    printf("[RT] TRACE id=%u slow_blocks=%u\n", capture_id, rt.slow_count);
     if (tone_request_frame) {
         printf("[RT] PLAY id=%u end_frame=%u interrupted=%u dac_files=%u dac_primed_files=%u "
                "dac_polls=%u dac_empty_polls=%u\n",
                capture_id, tone_end_frame, (unsigned)tone_interrupted, playback.files, playback.primed_files,
                playback.polls, playback.empty_polls);
+        for (unsigned i = 0; i < XC_RT_DIGIT_COUNT; i++) {
+            const struct xc_rt_digit_timing *digit = &playback.digits[i];
+            printf("[RT] DIGIT id=%u digit=%u valid=%u start_us=%u first_pcm_us=%u close_us=%u\n",
+                   capture_id, i + 1, digit->valid, digit->start_us, digit->first_pcm_us, digit->close_us);
+        }
     }
 }
 
@@ -374,6 +405,16 @@ static void stop_cpu_clock(void)
     }
 }
 
+static void stop_recording(void)
+{
+    stop_processing();
+    end_playback_probe();
+    if (tone_request_frame && !tone_end_frame) {
+        tone_play_stop_by_path((char *)speech_list[0]);
+    }
+    stop_cpu_clock();
+}
+
 static void release_capture(void)
 {
     if (timer_id) {
@@ -381,33 +422,69 @@ static void release_capture(void)
         timer_id = 0;
     }
     if (phase == WARMING || phase == RECORDING) {
-        stop_processing();
-        end_playback_probe();
-        if (tone_request_frame && !tone_end_frame) {
-            tone_play_stop_by_path((char *)speech_list[0]);
-        }
-        stop_cpu_clock();
+        stop_recording();
     } else if (phase == SELF_TEST && aec_acquired) {
         xianchong_aec_close();
         aec_acquired = 0;
     }
+    free(slow_blocks);
+    slow_blocks = NULL;
     free(samples);
     samples = NULL;
     phase = IDLE;
 }
 
+static void report_tick(void)
+{
+    if (slow_cursor < rt.slow_count) {
+        const struct slow_block *s = &slow_blocks[slow_cursor++];
+        const struct processing_times *t = &s->processing;
+        u32 other = s->response_us - s->wait_us - t->linear_us - t->v4_us[0] - t->v4_us[1];
+        printf("[RT] SLOW id=%u block=%u frame=%u arrival_us=%u wait_us=%u linear_us=%u "
+               "v4a_us=%u v4b_us=%u other_us=%u response_us=%u\n",
+               capture_id, s->block, s->block * RT_BLOCK, s->arrival_us, s->wait_us, t->linear_us,
+               t->v4_us[0], t->v4_us[1], other, s->response_us);
+        return;
+    }
+    if (report_error) {
+        printf("[MIC] ABORT id=%u reason=%s\n", capture_id, report_error);
+        release_capture();
+        return;
+    }
+    free(slow_blocks);
+    slow_blocks = NULL;
+    offset = 0;
+    crc = 0xffffffffu;
+    phase = EXPORTING;
+    printf("[MIC] BEGIN id=%u rate=%u samples=%u channels=2 order=mic0,aec aec_ref_gain=%u postfilter=v4\n",
+           capture_id, MIC_RATE, MIC_FRAMES, (unsigned)AEC_EXPORT_REF_GAIN);
+}
+
+static void finish_recording(const char *error)
+{
+    stop_recording();
+    phase = REPORTING;
+    report_error = error;
+    slow_cursor = 0;
+    print_rt_summary();
+}
+
 static void abort_capture(const char *reason)
 {
+    if (phase == RECORDING) {
+        finish_recording(reason);
+        if (!shutting_down) {
+            report_tick();
+            return;
+        }
+    }
     if (phase == SELF_TEST) {
         printf("[AEC-TEST] ABORT reason=%s blocks=%u\n", reason, test.blocks);
     } else {
-        int live = phase == RECORDING;
-        release_capture();
-        if (live) {
-            print_rt_summary();
+        if (phase == REPORTING && slow_cursor < rt.slow_count) {
+            printf("[RT] TRACE_STOP id=%u emitted=%u slow_blocks=%u\n", capture_id, slow_cursor, rt.slow_count);
         }
         printf("[MIC] ABORT id=%u reason=%s\n", capture_id, reason);
-        return;
     }
     release_capture();
 }
@@ -538,6 +615,10 @@ static void capture_tick(void *priv)
         }
         return;
     }
+    if (phase == REPORTING) {
+        report_tick();
+        return;
+    }
     if (phase == EXPORTING) {
         export_chunk();
         return;
@@ -604,15 +685,8 @@ static void capture_tick(void *priv)
                 abort_capture("tone_timing");
                 return;
             }
-            stop_processing();
-            end_playback_probe();
-            stop_cpu_clock();
-            print_rt_summary();
-            offset = 0;
-            crc = 0xffffffffu;
-            phase = EXPORTING;
-            printf("[MIC] BEGIN id=%u rate=%u samples=%u channels=2 order=mic0,aec aec_ref_gain=%u postfilter=v4\n",
-                   capture_id, MIC_RATE, MIC_FRAMES, (unsigned)AEC_EXPORT_REF_GAIN);
+            finish_recording(NULL);
+            report_tick();
         } else if (elapsed >= MIC_CAPTURE_MS + 500) {
             abort_capture(frames == MIC_FRAMES ? "worker_timeout" : "adc_timeout");
         }
@@ -668,7 +742,8 @@ void xianchong_mic_capture_request(void)
     samples = malloc(MIC_FRAMES * sizeof(*samples));
     fifo = malloc(RT_FIFO_BLOCKS * sizeof(*fifo));
     residual_state = malloc(xc_residual_bytes());
-    if (!samples || !fifo || !residual_state) {
+    slow_blocks = malloc(RT_BLOCKS * sizeof(*slow_blocks));
+    if (!samples || !fifo || !residual_state || !slow_blocks) {
         abort_capture("no_ram");
         return;
     }
