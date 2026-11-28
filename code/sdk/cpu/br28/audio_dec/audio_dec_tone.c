@@ -353,6 +353,15 @@ static volatile u8 xc_playback_enabled;
 static const void *xc_digit_file;
 static enum { XC_FIRST_PCM, XC_WAIT_BUFFERED, XC_BUFFERED } xc_digit_state;
 
+// Called under the audio-way lock for the currently tracked decoder.
+static struct xc_rt_digit_timing *xc_current_digit(void)
+{
+    if (!xc_playback.files || xc_playback.files > XC_RT_DIGIT_COUNT) {
+        return NULL;
+    }
+    return &xc_playback.digits[xc_playback.files - 1];
+}
+
 void xc_rt_playback_begin(void)
 {
     AUDIO_WAY_PEND();
@@ -383,6 +392,11 @@ static void xc_playback_file_start(const void *file)
         xc_playback.files++;
         xc_digit_file = file;
         xc_digit_state = XC_FIRST_PCM;
+        struct xc_rt_digit_timing *digit = xc_current_digit();
+        if (digit) {
+            digit->start_us = xc_rt_capture_time_us();
+            digit->valid = XC_RT_DIGIT_START;
+        }
     }
     AUDIO_WAY_POST();
 }
@@ -393,6 +407,11 @@ static void xc_playback_probe(const void *file)
     if (file == xc_digit_file && xc_digit_state == XC_FIRST_PCM) {
         // The first callback precedes the first write of this digit.
         xc_digit_state = XC_WAIT_BUFFERED;
+        struct xc_rt_digit_timing *digit = xc_current_digit();
+        if (digit) {
+            digit->first_pcm_us = xc_rt_capture_time_us();
+            digit->valid |= XC_RT_DIGIT_PCM;
+        }
     } else if (file == xc_digit_file) {
         int frames = sound_pcm_device_buffered_len((void *)AUDIO_WAY_TYPE_DAC);
         if (frames > 0 && xc_digit_state == XC_WAIT_BUFFERED) {
@@ -403,6 +422,20 @@ static void xc_playback_probe(const void *file)
             xc_playback.polls++;
             xc_playback.empty_polls += frames == 0;
         }
+    }
+    AUDIO_WAY_POST();
+}
+
+static void xc_playback_file_close(const void *file)
+{
+    AUDIO_WAY_PEND();
+    if (xc_digit_file == file) {
+        struct xc_rt_digit_timing *digit = xc_current_digit();
+        if (digit) {
+            digit->close_us = xc_rt_capture_time_us();
+            digit->valid |= XC_RT_DIGIT_CLOSE;
+        }
+        xc_digit_file = NULL;
     }
     AUDIO_WAY_POST();
 }
@@ -466,6 +499,11 @@ static int tone_dec_file_app_evt_cb(void *priv, enum audio_dec_app_event event, 
 #endif /* #if TONE_DEC_REPEAT_EN */
         break;
     case AUDIO_DEC_APP_EVENT_DEC_CLOSE:
+#ifdef CONFIG_BOARD_XIANCHONG
+        if (xc_playback_enabled) {
+            xc_playback_file_close(file_dec);
+        }
+#endif
         if (!audio_dec_app_mix_en) {
             tone_dec_stream_run_stop(file_dec->dec);
         }
