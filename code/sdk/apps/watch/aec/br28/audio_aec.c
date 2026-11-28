@@ -308,6 +308,13 @@ extern void AptFilt_Init(void *work, int filter_length, int partitions,
                          float convergence_db, float ref_energy_db, float dt_aggress);
 extern void AptFilt_Process(void *work, void *scratch, s16 *far, s16 *near,
                             s16 *out, int samples);
+extern void AptFilt_Config(void *work, int command, int *value);
+enum {
+    APTFILT_GET_CONVERGED = 0,
+    APTFILT_GET_MAIN_ERLE = 2,
+    APTFILT_GET_SHADOW_ERLE = 3,
+};
+_Static_assert(sizeof(int) == 4 && sizeof(float) == 4, "BR28 AptFilt status word size");
 
 static OS_MUTEX xianchong_aec_mutex;
 static u8 *xianchong_aec_work;
@@ -358,7 +365,8 @@ int xianchong_aec_open(void)
     return ret;
 }
 
-int xianchong_aec_process(s16 *mic, s16 *ref, s16 *out)
+int xianchong_aec_process_with_status(s16 *mic, s16 *ref, s16 *out,
+                                      struct xianchong_aec_status *status)
 {
     if (!mic || !ref || !out || mic == out || ref == out) {
         return -EINVAL;
@@ -368,10 +376,24 @@ int xianchong_aec_process(s16 *mic, s16 *ref, s16 *out)
     if (xianchong_aec_work) {
         AptFilt_Process(xianchong_aec_work, xianchong_aec_scratch,
                         ref, mic, out, XIANCHONG_AEC_FRAME_SAMPLES);
+        if (status) {
+            /* Config returns each ERLE float as bits in a 32-bit integer. */
+            int bits;
+            AptFilt_Config(xianchong_aec_work, APTFILT_GET_CONVERGED, &status->converged);
+            AptFilt_Config(xianchong_aec_work, APTFILT_GET_MAIN_ERLE, &bits);
+            memcpy(&status->main_erle_db, &bits, sizeof(bits));
+            AptFilt_Config(xianchong_aec_work, APTFILT_GET_SHADOW_ERLE, &bits);
+            memcpy(&status->shadow_erle_db, &bits, sizeof(bits));
+        }
         ret = 0;
     }
     os_mutex_post(&xianchong_aec_mutex);
     return ret;
+}
+
+int xianchong_aec_process(s16 *mic, s16 *ref, s16 *out)
+{
+    return xianchong_aec_process_with_status(mic, ref, out, NULL);
 }
 
 void xianchong_aec_close(void)

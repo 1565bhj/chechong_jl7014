@@ -119,8 +119,16 @@ int audio_aec_init(u16 sample_rate);
  * mic and ref are synchronous ADC inputs. out is a separate frame buffer.
  * A phone call can preempt the session; open/process return 0 on success. */
 #define XIANCHONG_AEC_FRAME_SAMPLES 256
+struct xianchong_aec_status {
+    int converged;
+    float main_erle_db;
+    float shadow_erle_db;
+};
 int xianchong_aec_open(void);
 int xianchong_aec_process(s16 *mic, s16 *ref, s16 *out);
+/* Optional vendor diagnostics for this frame, populated on success. */
+int xianchong_aec_process_with_status(s16 *mic, s16 *ref, s16 *out,
+                                      struct xianchong_aec_status *status);
 void xianchong_aec_close(void);
 #endif
 
