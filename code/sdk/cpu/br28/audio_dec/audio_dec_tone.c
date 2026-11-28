@@ -12,6 +12,11 @@
 #include "clock_cfg.h"
 #include "audio_dec.h"
 
+#ifdef CONFIG_BOARD_XIANCHONG
+#include "audio_way.h"
+#include "board_7014f5_demo/xianchong_rt_playback.h"
+#endif
+
 #define AUDIO_DEC_TONE_AT_CODE_EVENT_CB		AT(.audio_dec_tone_event_callback)
 
 #define AUDIO_DEC_TONE_WAIT_USE_PRIO			0 // 采用优先级顺序播放方式
@@ -342,6 +347,67 @@ static void tone_dec_end_ctrl(struct tone_dec_handle *dec)
     os_mutex_post(&dec->mutex);
 }
 
+#ifdef CONFIG_BOARD_XIANCHONG
+static struct xc_rt_playback_stats xc_playback;
+static volatile u8 xc_playback_enabled;
+static const void *xc_digit_file;
+static enum { XC_FIRST_PCM, XC_WAIT_BUFFERED, XC_BUFFERED } xc_digit_state;
+
+void xc_rt_playback_begin(void)
+{
+    AUDIO_WAY_PEND();
+    memset(&xc_playback, 0, sizeof(xc_playback));
+    xc_digit_file = NULL;
+    xc_playback_enabled = 1;
+    AUDIO_WAY_POST();
+}
+
+void xc_rt_playback_end(struct xc_rt_playback_stats *stats)
+{
+    if (!xc_playback_enabled && !stats) {
+        return;
+    }
+    AUDIO_WAY_PEND();
+    xc_playback_enabled = 0;
+    xc_digit_file = NULL;
+    if (stats) {
+        *stats = xc_playback;
+    }
+    AUDIO_WAY_POST();
+}
+
+static void xc_playback_file_start(const void *file)
+{
+    AUDIO_WAY_PEND();
+    if (xc_playback_enabled) {
+        xc_playback.files++;
+        xc_digit_file = file;
+        xc_digit_state = XC_FIRST_PCM;
+    }
+    AUDIO_WAY_POST();
+}
+
+static void xc_playback_probe(const void *file)
+{
+    AUDIO_WAY_PEND();
+    if (file == xc_digit_file && xc_digit_state == XC_FIRST_PCM) {
+        // The first callback precedes the first write of this digit.
+        xc_digit_state = XC_WAIT_BUFFERED;
+    } else if (file == xc_digit_file) {
+        int frames = sound_pcm_device_buffered_len((void *)AUDIO_WAY_TYPE_DAC);
+        if (frames > 0 && xc_digit_state == XC_WAIT_BUFFERED) {
+            xc_playback.primed_files++;
+            xc_digit_state = XC_BUFFERED;
+        }
+        if (frames >= 0 && xc_digit_state == XC_BUFFERED) {
+            xc_playback.polls++;
+            xc_playback.empty_polls += frames == 0;
+        }
+    }
+    AUDIO_WAY_POST();
+}
+#endif
+
 /*----------------------------------------------------------------------------*/
 /**@brief    file提示音解码回调
    @param    *priv: 私有句柄
@@ -366,10 +432,20 @@ static int tone_dec_file_app_evt_cb(void *priv, enum audio_dec_app_event event, 
         break;
     case AUDIO_DEC_APP_EVENT_DEC_OUTPUT:
         // param[0]:*data. param[1]:data_len
+#ifdef CONFIG_BOARD_XIANCHONG
+        if (xc_playback_enabled && param[1] > 0) {
+            xc_playback_probe(file_dec);
+        }
+#endif
         break;
     case AUDIO_DEC_APP_EVENT_DEC_POST:
         break;
     case AUDIO_DEC_APP_EVENT_START_INIT_OK:
+#ifdef CONFIG_BOARD_XIANCHONG
+        if (xc_playback_enabled) {
+            xc_playback_file_start(file_dec);
+        }
+#endif
         log_i("tone_file start init ok\n");
         if (dec->cur_list->stream_handler) {
             // 删除原有的数据流，需要在回调中重新设置
