@@ -1616,8 +1616,11 @@ DAC硬件上的连接方式,可选的配置：
 #define TCFG_ASR_UART_BAUDRATE              9600
 #undef TCFG_UART0_TX_PORT
 #define TCFG_UART0_TX_PORT                  IO_PORT_DP
+#ifndef XIANCHONG_LOG_BAUDRATE
+#define XIANCHONG_LOG_BAUDRATE              115200
+#endif
 #undef TCFG_UART0_BAUDRATE
-#define TCFG_UART0_BAUDRATE                 115200
+#define TCFG_UART0_BAUDRATE                 XIANCHONG_LOG_BAUDRATE
 #undef TCFG_LOWPOWER_LOWPOWER_SEL
 #define TCFG_LOWPOWER_LOWPOWER_SEL          0
 #undef TCFG_IOKEY_ENABLE
