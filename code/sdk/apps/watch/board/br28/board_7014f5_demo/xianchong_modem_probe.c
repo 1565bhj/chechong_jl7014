@@ -11,6 +11,8 @@ static const char *const commands[] = { "AT", "AT+CGMM", "AT+CGMR" };
 static u8 modem_rx_dma[1024] __attribute__((aligned(4)));
 static u8 modem_tx[16] __attribute__((aligned(4)));
 static volatile u8 rx_overflow;
+static u32 rx_bytes;
+static u8 rx_prefix[48];
 static u16 probe_timer;
 static u32 last_send;
 static u8 step, attempts, waiting, got_identity;
@@ -29,6 +31,21 @@ static void finish_probe(const char *reason)
 {
     sys_timer_del(probe_timer);
     uart_deinit(UART_NUM_1);
+    unsigned saved = MIN(rx_bytes, sizeof(rx_prefix));
+    printf("[4G] RX bytes=%u first=%u\n", (unsigned)rx_bytes, saved);
+    for (unsigned offset = 0; offset < saved; offset += 16) {
+        static const char hex[] = "0123456789ABCDEF";
+        char row[3 * 16];
+        unsigned count = MIN(16u, saved - offset);
+        for (unsigned i = 0; i < count; i++) {
+            u8 value = rx_prefix[offset + i];
+            row[3 * i] = hex[value >> 4];
+            row[3 * i + 1] = hex[value & 0x0f];
+            row[3 * i + 2] = ' ';
+        }
+        row[3 * count - 1] = '\0';
+        printf("[4G] RX hex %s\n", row);
+    }
     if (reason) {
         printf("[4G] FAIL cmd=%s reason=%s\n", commands[step], reason);
     } else {
@@ -73,6 +90,14 @@ static void modem_tick(void *priv)
     if (n < 0 || rx_overflow) {
         finish_probe(n < 0 ? "rx_error" : "rx_overflow");
         return;
+    }
+    // Count bytes delivered by UART1 before text framing, including binary and echo.
+    if (n > 0) {
+        if (rx_bytes < sizeof(rx_prefix)) {
+            unsigned keep = MIN((unsigned)n, sizeof(rx_prefix) - rx_bytes);
+            memcpy(rx_prefix + rx_bytes, bytes, keep);
+        }
+        rx_bytes += (unsigned)n;
     }
     for (int i = 0; i < n; i++) {
         u8 c = bytes[i];
