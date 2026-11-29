@@ -201,6 +201,19 @@ static int modem_probe_init(void)
         uart_deinit(port);
         return err;
     }
+    // UART1 is ready with TX idle high. Switch only the two modem pads to MSYS.
+    const u32 modem_pins = BIT(4) | BIT(5);
+    u32 before = P11_PORT->PB_SEL;
+    P11_PORT->PB_SEL &= ~modem_pins;
+    u32 after = P11_PORT->PB_SEL;
+    printf("[4G] P11 select PB4=%u->%u PB5=%u->%u\n",
+           (unsigned)!!(before & BIT(4)), (unsigned)!!(after & BIT(4)),
+           (unsigned)!!(before & BIT(5)), (unsigned)!!(after & BIT(5)));
+    if (after & modem_pins) {
+        uart_deinit(port);
+        puts("[4G] FAIL modem pins still owned by P11\n");
+        return -1;
+    }
     // R35 holds U3 PWR_ON/OFF low. PC1 switches VBAT_LTE; PG0 holds DTR awake.
     gpio_direction_output(IO_PORTG_00, 0);
     gpio_direction_output(IO_PORTC_01, 1);
