@@ -34,7 +34,8 @@ static const char *speech_list[] = {
 };
 enum test_case { PLAY_ONLY, DOUBLE_TALK, NEAR_ONLY, QUIET, CASE_COUNT };
 static const char *const case_names[] = { "play_only", "double_talk", "near_only", "quiet" };
-static enum test_case scenario;
+// The first two recordings after the self-test are for near and far speech.
+static enum test_case scenario = NEAR_ONLY;
 
 #define RT_BLOCK       XIANCHONG_AEC_FRAME_SAMPLES
 #define RT_BLOCKS      (MIC_FRAMES / RT_BLOCK)
@@ -43,9 +44,41 @@ static enum test_case scenario;
 #define HOP_US         (XC_RESIDUAL_HOP * 1000000u / MIC_RATE)
 
 struct export_frame {
-    s16 mic0;
-    s16 aec;
+    s16 v4;
+    union {
+        s16 pg8;    // Synchronous reference retained until this AGC frame is processed.
+        s16 agc;
+    };
 };
+
+// BR28 aec.a, agc_adv.c.o. Use the single-mic CVP fallback gains from
+// audio_aec_param_init and the vendor's 10 ms frame for gain-only operation.
+struct agc_adv_para;
+struct agc_adv_init_para {
+    float max_lvl;
+    float dt_gain_fade_in, dt_gain_fade_out, ndt_gain_fade_in, ndt_gain_fade_out;
+    float ndt_max_gain, ndt_min_gain, ndt_speech_thr;
+    float dt_max_gain, dt_min_gain, dt_speech_thr;
+    int echo_look_ahead;
+    float echo_present_thr;
+    int echo_hold, frame_size, fs;
+};
+extern int agc_adv_QueryBufferSize(const struct agc_adv_init_para *params);
+extern void agc_adv_Init(struct agc_adv_para *state, const struct agc_adv_init_para *params);
+extern void agc_adv_Process(struct agc_adv_para *state, s16 *pg8, s16 *v4, s16 *out, int points);
+
+#define AGC_FRAME (MIC_RATE / 100u)
+static const struct agc_adv_init_para agc_params = {
+    .dt_gain_fade_in = 1.3f, .dt_gain_fade_out = 0.9f,
+    .ndt_gain_fade_in = 1.3f, .ndt_gain_fade_out = 0.9f,
+    .ndt_max_gain = 12.f, .ndt_speech_thr = -50.f,
+    .dt_max_gain = 12.f, .dt_speech_thr = -40.f, .echo_present_thr = -70.f,
+    .frame_size = AGC_FRAME, .fs = MIC_RATE,
+};
+_Static_assert(sizeof(agc_params) == 64 && MIC_FRAMES % AGC_FRAME == 0 &&
+               AGC_FRAME <= RT_BLOCK, "BR28 AGC parameter and frame layout");
+static struct agc_adv_para *agc_state;
+static unsigned agc_offset, agc_changed;
 struct adc_block {
     s16 pair[RT_BLOCK * ADC_CHANNELS];
     u32 arrival_us;
@@ -61,7 +94,7 @@ _Static_assert(sizeof(struct export_frame) == 4 && MIC_FRAMES % RT_BLOCK == 0 &&
                RT_BLOCK == XC_RESIDUAL_HOP * 2 && XC_RESIDUAL_DELAY % XC_RESIDUAL_HOP == 0,
                "real-time block and delay alignment");
 
-enum capture_phase { IDLE, SELF_TEST, WARMING, RECORDING, REPORTING, EXPORTING };
+enum capture_phase { IDLE, SELF_TEST, WARMING, RECORDING, REPORTING, COMPARING_AGC, EXPORTING };
 static enum capture_phase phase;
 static u8 shutting_down, adc_open, aec_acquired, playback_active, cpu_clock_active;
 static u32 capture_id, started_at, offset, crc;
@@ -187,8 +220,8 @@ static u32 residual_hop(u32 start, const s16 *linear, const s16 *reference)
     if (start >= XC_RESIDUAL_DELAY) {
         struct export_frame *aligned = samples + (start - XC_RESIDUAL_DELAY);
         for (unsigned i = 0; i < XC_RESIDUAL_HOP; i++) {
-            aligned[i].aec = far_input[i];
-            rt.changed += aligned[i].mic0 != far_input[i];
+            rt.changed += aligned[i].v4 != far_input[i];
+            aligned[i].v4 = far_input[i];
         }
     }
     return elapsed;
@@ -200,8 +233,10 @@ static int process_block(const struct adc_block *input, unsigned start, struct p
     const u32 gate_power = 8692403u;
     u32 ref_power = 0;
     for (unsigned i = 0; i < RT_BLOCK; i++) {
-        samples[start + i].mic0 = near_input[i] = input->pair[2 * i];
+        // V4 replaces the raw MIC here once its delayed hop is ready.
+        samples[start + i].v4 = near_input[i] = input->pair[2 * i];
         int ref = input->pair[2 * i + 1];
+        samples[start + i].pg8 = ref;
         if (ref_power < gate_power) {
             ref_power += ref * ref;
         }
@@ -429,6 +464,8 @@ static void release_capture(void)
     }
     free(slow_blocks);
     slow_blocks = NULL;
+    free(agc_state);
+    agc_state = NULL;
     free(samples);
     samples = NULL;
     phase = IDLE;
@@ -453,10 +490,46 @@ static void report_tick(void)
     }
     free(slow_blocks);
     slow_blocks = NULL;
+    int size = agc_adv_QueryBufferSize(&agc_params);
+    agc_state = size > 0 ? malloc(size) : NULL;
+    if (!agc_state) {
+        printf("[MIC] ABORT id=%u reason=agc_alloc bytes=%d\n", capture_id, size);
+        release_capture();
+        return;
+    }
+    agc_adv_Init(agc_state, &agc_params);
+    agc_offset = agc_changed = 0;
+    phase = COMPARING_AGC;
+    printf("[AGC] BEGIN id=%u stage=post_capture frame=%u max_db=12 ref=pg8\n",
+           capture_id, (unsigned)AGC_FRAME);
+}
+
+static void agc_tick(void)
+{
+    // ADC and its worker have stopped. Reuse their scratch buffers and bound
+    // the work per timer tick so the power key is serviced between batches.
+    for (int frame = 0; frame < 8 && agc_offset < MIC_FRAMES; frame++, agc_offset += AGC_FRAME) {
+        struct export_frame *p = samples + agc_offset;
+        for (unsigned i = 0; i < AGC_FRAME; i++) {
+            near_input[i] = p[i].v4;
+            far_input[i] = p[i].pg8;
+        }
+        agc_adv_Process(agc_state, far_input, near_input, linear_output, AGC_FRAME);
+        for (unsigned i = 0; i < AGC_FRAME; i++) {
+            p[i].agc = linear_output[i];
+            agc_changed += p[i].v4 != p[i].agc;
+        }
+    }
+    if (agc_offset < MIC_FRAMES) {
+        return;
+    }
+    printf("[AGC] END id=%u samples=%u changed=%u\n", capture_id, agc_offset, agc_changed);
+    free(agc_state);
+    agc_state = NULL;
     offset = 0;
     crc = 0xffffffffu;
     phase = EXPORTING;
-    printf("[MIC] BEGIN id=%u rate=%u samples=%u channels=2 order=mic0,aec aec_ref_gain=%u postfilter=v4\n",
+    printf("[MIC] BEGIN id=%u rate=%u samples=%u channels=2 order=v4,agc aec_ref_gain=%u postfilter=v4 agc=jl\n",
            capture_id, MIC_RATE, MIC_FRAMES, (unsigned)AEC_EXPORT_REF_GAIN);
 }
 
@@ -617,6 +690,10 @@ static void capture_tick(void *priv)
     }
     if (phase == REPORTING) {
         report_tick();
+        return;
+    }
+    if (phase == COMPARING_AGC) {
+        agc_tick();
         return;
     }
     if (phase == EXPORTING) {
