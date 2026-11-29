@@ -19,6 +19,7 @@ static u8 step, attempts, waiting, got_identity;
 static char line[160];
 static unsigned used;
 static u8 drop_line;
+static u8 pb4_intervals;
 
 static void modem_irq(uart_dev port, enum uart_event_v1 event)
 {
@@ -51,6 +52,35 @@ static void finish_probe(const char *reason)
     } else {
         puts("[4G] PASS AT model revision\n");
     }
+}
+
+// The UART has released PB4. Sample the pad at the end of each one-second hold.
+static void pb4_scope_tick(void *priv)
+{
+    unsigned drive = pb4_intervals & 1;
+    unsigned pad = !!(JL_PORTB->IN & BIT(4));
+    printf("[4G] PB4 drive=%u pad=%u\n", drive, pad);
+    if (++pb4_intervals == 10) {
+        gpio_set_direction(IO_PORTB_04, 1);
+        gpio_set_die(IO_PORTB_04, 0);
+        sys_timer_del(probe_timer);
+        puts("[4G] PB4 END released\n");
+        return;
+    }
+    gpio_set_output_value(IO_PORTB_04, !drive);
+}
+
+static void start_pb4_scope(void)
+{
+    probe_timer = sys_timer_add(NULL, pb4_scope_tick, 1000);
+    if (!probe_timer) {
+        puts("[4G] PB4 skipped: no timer\n");
+        return;
+    }
+    pb4_intervals = 0;
+    gpio_direction_output(IO_PORTB_04, 0);
+    gpio_set_die(IO_PORTB_04, 1);
+    puts("[4G] PB4 BEGIN low/high 1000ms x5\n");
 }
 
 // Commands are issued one at a time. Echo and unsolicited indications can
@@ -123,6 +153,9 @@ static void modem_tick(void *priv)
     }
     if (waiting && (step != SYNC || attempts >= 30)) {
         finish_probe("timeout");
+        if (step == SYNC && rx_bytes == 0) {
+            start_pb4_scope();
+        }
         return;
     }
     unsigned len = strlen(commands[step]);
