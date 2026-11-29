@@ -1,4 +1,4 @@
-"""从 XCOM 日志恢复 16 kHz 的对话麦克风、PG8 功放回采和 AEC 输出录音。"""
+"""从 XCOM 日志恢复 16 kHz 对话麦克风、PG8、AEC 或 AGC 对照录音。"""
 
 import argparse
 import codecs
@@ -18,6 +18,7 @@ BEGIN = re.compile(
     r"(?: channels=2 order=(?P<pair>mic0,pg8)"
     r"(?: tone_request_frame=(?P<request_frame>\d+) tone_ms=(?P<tone_ms>\d+))?"
     r"| channels=2 order=(?P<live>mic0,aec) aec_ref_gain=8 postfilter=v4"
+    r"| channels=2 order=(?P<agc>v4,agc) aec_ref_gain=8 postfilter=v4 agc=jl"
     r"| channels=3 order=(?P<triple>mic0,pg8,aec)"
     r"(?: aec_ref_gain=(?P<ref_gain>8)(?: postfilter=(?P<postfilter>v4))?)?)?", re.ASCII)
 DATA = re.compile(r"id=(\d+) offset=(\d+) hex=([0-9a-fA-F]+)", re.ASCII)
@@ -121,7 +122,9 @@ def convert(log_path, out_dir):
                     continue
                 new_id, rate, samples = map(int, match.group(1, 2, 3))
                 tracks = (match["pair"] or match["live"] or match["triple"] or "mic0").split(",")
-                if match["live"]:
+                if match["agc"]:
+                    tracks = ["v4-pre-agc", "v4-jl-agc"]
+                elif match["live"]:
                     tracks[-1] = "aec-refx8-v4-live"
                 elif match["ref_gain"]:
                     tracks[-1] = f"aec-refx{match['ref_gain']}"
