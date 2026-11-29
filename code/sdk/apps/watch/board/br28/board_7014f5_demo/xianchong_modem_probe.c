@@ -2,6 +2,7 @@
 
 #ifdef CONFIG_BOARD_XIANCHONG
 #include "system/includes.h"
+#include "asm/power/p11.h"
 #include "../uart_v1.h"
 
 // U3 main UART0 is on the 1.8 V side of Q1/Q8. JL UART0 and UART2
@@ -59,7 +60,13 @@ static void pb4_scope_tick(void *priv)
 {
     unsigned drive = pb4_intervals & 1;
     unsigned pad = !!(JL_PORTB->IN & BIT(4));
-    printf("[4G] PB4 drive=%u pad=%u\n", drive, pad);
+    unsigned out = !!(JL_PORTB->OUT & BIT(4));
+    unsigned dir = !!(JL_PORTB->DIR & BIT(4));
+    unsigned die = !!(JL_PORTB->DIE & BIT(4));
+    unsigned omap = JL_OMAP->PB4_OUT & 3;
+    unsigned p11 = !!(P11_PORT->PB_SEL & BIT(4));
+    printf("[4G] PB4 drive=%u pad=%u out=%u dir=%u die=%u omap=%u p11=%u\n",
+           drive, pad, out, dir, die, omap, p11);
     if (++pb4_intervals == 10) {
         gpio_set_direction(IO_PORTB_04, 1);
         gpio_set_die(IO_PORTB_04, 0);
