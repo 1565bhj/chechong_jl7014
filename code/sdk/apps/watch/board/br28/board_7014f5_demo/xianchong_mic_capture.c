@@ -68,7 +68,9 @@ extern void agc_adv_Init(struct agc_adv_para *state, const struct agc_adv_init_p
 extern void agc_adv_Process(struct agc_adv_para *state, s16 *pg8, s16 *v4, s16 *out, int points);
 
 #define AGC_FRAME (MIC_RATE / 100u)
+#define AGC_PEAK_TARGET_DBFS (-12)
 static const struct agc_adv_init_para agc_params = {
+    .max_lvl = AGC_PEAK_TARGET_DBFS,
     .dt_gain_fade_in = 1.3f, .dt_gain_fade_out = 0.9f,
     .ndt_gain_fade_in = 1.3f, .ndt_gain_fade_out = 0.9f,
     .ndt_max_gain = 12.f, .ndt_speech_thr = -50.f,
@@ -500,8 +502,8 @@ static void report_tick(void)
     agc_adv_Init(agc_state, &agc_params);
     agc_offset = agc_changed = 0;
     phase = COMPARING_AGC;
-    printf("[AGC] BEGIN id=%u stage=post_capture frame=%u max_db=12 ref=pg8\n",
-           capture_id, (unsigned)AGC_FRAME);
+    printf("[AGC] BEGIN id=%u stage=post_capture frame=%u max_db=12 ref=pg8 peak_target_dbfs=%d\n",
+           capture_id, (unsigned)AGC_FRAME, AGC_PEAK_TARGET_DBFS);
 }
 
 static void agc_tick(void)
