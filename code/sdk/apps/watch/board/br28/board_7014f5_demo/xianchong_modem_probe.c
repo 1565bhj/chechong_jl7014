@@ -7,8 +7,12 @@
 
 // U3 main UART0 is on the 1.8 V side of Q1/Q8. JL UART0 and UART2
 // are already used by the log and the wake-word chip respectively.
-enum { SYNC, MODEL, REVISION, DONE };
-static const char *const commands[] = { "AT", "AT+CGMM", "AT+CGMR" };
+enum { SYNC, MODEL, REVISION, SIM_QUERY, SIGNAL_QUERY, REG_QUERY, DONE };
+static const char *const commands[] = {
+    "AT", "AT+CGMM", "AT+CGMR", "AT+CPIN?", "AT+CSQ", "AT+CEREG?"
+};
+enum { SIM_TRIES = 10, SIM_INTERVAL_MS = 2000, REG_TRIES = 25, REG_INTERVAL_MS = 5000 };
+enum { SIM_UNAVAILABLE, SIM_READY, SIM_INITIALIZING };
 static u8 modem_rx_dma[1024] __attribute__((aligned(4)));
 static u8 modem_tx[16] __attribute__((aligned(4)));
 static volatile u8 rx_overflow;
@@ -16,7 +20,8 @@ static u32 rx_bytes;
 static u8 rx_prefix[48];
 static u16 probe_timer;
 static u32 last_send;
-static u8 step, attempts, waiting, got_identity;
+static u8 step, attempts, waiting, got_payload;
+static u8 sim_state, reg_status;
 static char line[160];
 static unsigned used;
 static u8 drop_line;
@@ -51,7 +56,7 @@ static void finish_probe(const char *reason)
     if (reason) {
         printf("[4G] FAIL cmd=%s reason=%s\n", commands[step], reason);
     } else {
-        puts("[4G] PASS AT model revision\n");
+        puts("[4G] PASS SIM LTE registration\n");
     }
 }
 
@@ -90,8 +95,103 @@ static void start_pb4_scope(void)
     puts("[4G] PB4 BEGIN low/high 1000ms x5\n");
 }
 
-// Commands are issued one at a time. Echo and unsolicited indications can
-// arrive between payload and OK. Both identity replies include digits.
+static const char *skip_spaces(const char *p)
+{
+    while (*p == ' ') {
+        p++;
+    }
+    return p;
+}
+
+// AT+CSQ and AT+CEREG? both start with two decimal fields. Registration
+// URCs have no mode field: their second field, if present, is a quoted TAC.
+static int read_field(const char **cursor)
+{
+    const char *p = skip_spaces(*cursor);
+    if (*p < '0' || *p > '9') {
+        return -1;
+    }
+    unsigned value = 0;
+    do {
+        value = value * 10 + (*p++ - '0');
+        if (value > 99) {
+            return -1;
+        }
+    } while (*p >= '0' && *p <= '9');
+    *cursor = skip_spaces(p);
+    return value;
+}
+
+static void accept_numeric_reply(const char *p)
+{
+    int first = read_field(&p);
+    if (first < 0 || *p != ',') {
+        return;
+    }
+    p++;
+    int second = read_field(&p);
+    if (second < 0) {
+        return;
+    }
+    if (step == SIGNAL_QUERY) {
+        if (*p || (first > 31 && first != 99) || (second > 7 && second != 99)) {
+            return;
+        }
+        printf("[4G] csq rssi=%d ber=%d\n", first, second);
+    } else {
+        if ((*p && *p != ',') || first > 5 || second > 10) {
+            return;
+        }
+        reg_status = second;
+        printf("[4G] cereg stat=%d\n", second);
+    }
+    got_payload = 1;
+}
+
+// Keep the first handshake milestone and wait for a terminal OK for each
+// query. Reissue the same read-only query while SIM or LTE is starting up.
+static const char *complete_command(void)
+{
+    if (step != SYNC && !got_payload) {
+        return step <= REVISION ? "missing_identity" : "missing_query_result";
+    }
+    printf("[4G] RX OK cmd=%s\n", commands[step]);
+    waiting = got_payload = 0;
+    if (step == SIM_QUERY && sim_state != SIM_READY) {
+        if (sim_state == SIM_UNAVAILABLE) {
+            return "sim_not_ready";
+        }
+        return attempts < SIM_TRIES ? NULL : "sim_start_timeout";
+    }
+    if (step == REG_QUERY && reg_status != 1 && reg_status != 5) {
+        if (reg_status == 3) {
+            return "registration_denied";
+        }
+        return attempts < REG_TRIES ? NULL : "registration_timeout";
+    }
+    if (step == REVISION) {
+        puts("[4G] PASS AT model revision\n");
+    }
+    step++;
+    attempts = 0;
+    return NULL;
+}
+
+// SIM startup may return a plain ERROR in the modem's default error mode.
+// With extended errors, retry busy/not-ready only. Preserve the raw error.
+static int sim_start_error(const char *reply)
+{
+    if (!strcmp(reply, "ERROR")) {
+        return 1;
+    }
+    if (strncmp(reply, "+CME ERROR:", 11)) {
+        return 0;
+    }
+    const char *value = skip_spaces(reply + 11);
+    return !strcmp(value, "14") || !strcmp(value, "SIM busy") ||
+           !strcmp(value, "SIM not ready");
+}
+
 static const char *accept_line(void)
 {
     if (!waiting || !strcmp(line, commands[step])) {
@@ -99,20 +199,36 @@ static const char *accept_line(void)
     }
     if (!strcmp(line, "ERROR") || !strncmp(line, "+CME ERROR", 10)) {
         printf("[4G] RX %s\n", line);
+        if (step == SIM_QUERY && sim_start_error(line)) {
+            waiting = got_payload = 0;
+            return attempts < SIM_TRIES ? NULL : "sim_query_failed";
+        }
         return "modem_error";
     }
     if (!strcmp(line, "OK")) {
-        if (step != SYNC && !got_identity) {
-            return "missing_identity";
+        return complete_command();
+    }
+    if (step == SIM_QUERY && !strncmp(line, "+CPIN:", 6)) {
+        const char *value = skip_spaces(line + 6);
+        if (*value) {
+            printf("[4G] sim=%s\n", value);
+            sim_state = SIM_UNAVAILABLE;
+            if (!strcmp(value, "READY")) {
+                sim_state = SIM_READY;
+            } else if (!strcmp(value, "NOT READY")) {
+                sim_state = SIM_INITIALIZING;
+            }
+            got_payload = 1;
         }
-        printf("[4G] RX OK cmd=%s\n", commands[step]);
-        step++;
-        attempts = waiting = got_identity = 0;
-    } else if (step != SYNC && line[0] != '+' && line[0] != '^') {
+    } else if (step == SIGNAL_QUERY && !strncmp(line, "+CSQ:", 5)) {
+        accept_numeric_reply(line + 5);
+    } else if (step == REG_QUERY && !strncmp(line, "+CEREG:", 7)) {
+        accept_numeric_reply(line + 7);
+    } else if ((step == MODEL || step == REVISION) && line[0] != '+' && line[0] != '^') {
         for (unsigned i = 0; line[i]; i++) {
             if (line[i] >= '0' && line[i] <= '9') {
                 printf("[4G] %s=%s\n", step == MODEL ? "model" : "revision", line);
-                got_identity = 1;
+                got_payload = 1;
                 break;
             }
         }
@@ -139,6 +255,9 @@ static void modem_tick(void *priv)
     for (int i = 0; i < n; i++) {
         u8 c = bytes[i];
         if (c == '\r' || c == '\n') {
+            while (used && line[used - 1] == ' ') {
+                used--;
+            }
             if (used && !drop_line) {
                 line[used] = 0;
                 const char *err = accept_line();
@@ -148,10 +267,10 @@ static void modem_tick(void *priv)
                 }
             }
             used = drop_line = 0;
-        } else if (c < 32 || c > 126 || used >= sizeof(line) - 1) {
+        } else if ((c < 32 && c != '\t') || c > 126 || used >= sizeof(line) - 1) {
             drop_line = 1;
         } else if (!drop_line) {
-            line[used++] = c;
+            line[used++] = c == '\t' ? ' ' : c;
         }
     }
     u32 now = timer_get_ms();
@@ -165,11 +284,20 @@ static void modem_tick(void *priv)
         }
         return;
     }
+    if (!waiting && attempts) {
+        u32 interval = step == SIM_QUERY ? SIM_INTERVAL_MS : REG_INTERVAL_MS;
+        if (now - last_send < interval) {
+            return;
+        }
+    }
+    if (uart_is_send_complete(UART_NUM_1) != 1) {
+        finish_probe("tx_error");
+        return;
+    }
     unsigned len = strlen(commands[step]);
     memcpy(modem_tx, commands[step], len);
     modem_tx[len++] = '\r';
-    if (uart_is_send_complete(UART_NUM_1) != 1 ||
-        uart_send_bytes(UART_NUM_1, modem_tx, len) != len) {
+    if (uart_send_bytes(UART_NUM_1, modem_tx, len) != len) {
         finish_probe("tx_error");
         return;
     }
