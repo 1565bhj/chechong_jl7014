@@ -217,16 +217,87 @@ static int read_address_field(const char **cursor, char *value, unsigned capacit
     return 1;
 }
 
-static int address_is_assigned(const char *address)
+static int ipv4_address_is_assigned(const char *address)
 {
-    for (; *address; address++) {
-        if ((*address >= '1' && *address <= '9') ||
-            (*address >= 'a' && *address <= 'f') ||
-            (*address >= 'A' && *address <= 'F')) {
-            return 1;
+    unsigned nonzero = 0;
+    for (unsigned octet = 0; octet < 4; octet++) {
+        unsigned value = 0, digits = 0;
+        while (*address >= '0' && *address <= '9') {
+            value = value * 10 + (*address++ - '0');
+            if (++digits > 3 || value > 255) {
+                return 0;
+            }
+        }
+        if (!digits) {
+            return 0;
+        }
+        nonzero |= value;
+        if (octet != 3) {
+            if (*address++ != '.') {
+                return 0;
+            }
         }
     }
-    return 0;
+    return !*address && nonzero;
+}
+
+static int ipv6_address_is_assigned(const char *address)
+{
+    unsigned groups = 0, compressed = 0, nonzero = 0;
+    const char *p = address;
+    if (!*p) {
+        return 0;
+    }
+    if (*p == ':') {
+        if (p[1] != ':') {
+            return 0;
+        }
+        compressed = 1;
+        p += 2;
+    }
+    while (*p) {
+        unsigned digits = 0, value = 0;
+        while ((*p >= '0' && *p <= '9') ||
+               (*p >= 'a' && *p <= 'f') ||
+               (*p >= 'A' && *p <= 'F')) {
+            unsigned digit = *p <= '9' ? (unsigned)(*p - '0') :
+                             (*p <= 'F' ? (unsigned)(*p - 'A' + 10) :
+                                          (unsigned)(*p - 'a' + 10));
+            value = (value << 4) | digit;
+            p++;
+            if (++digits > 4) {
+                return 0;
+            }
+        }
+        if (!digits || ++groups > 8) {
+            return 0;
+        }
+        nonzero |= value;
+        if (!*p) {
+            break;
+        }
+        if (*p++ != ':') {
+            return 0;
+        }
+        if (*p == ':') {
+            if (compressed) {
+                return 0;
+            }
+            compressed = 1;
+            p++;
+            if (!*p) {
+                break;
+            }
+        } else if (!*p) {
+            return 0;
+        }
+    }
+    return (compressed ? groups < 8 : groups == 8) && nonzero;
+}
+
+static int address_is_assigned(const char *address)
+{
+    return ipv4_address_is_assigned(address) || ipv6_address_is_assigned(address);
 }
 
 static void accept_pdp_address(const char *p)
@@ -296,7 +367,6 @@ static const char *complete_command(void)
         if (!active_context_has_address) {
             return "no_active_pdp_ip";
         }
-        puts("[4G] PASS packet data context IP\n");
     }
     if (step == REVISION) {
         puts("[4G] PASS AT model revision\n");
