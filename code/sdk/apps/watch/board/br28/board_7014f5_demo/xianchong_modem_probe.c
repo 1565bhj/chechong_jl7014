@@ -9,17 +9,19 @@
 // are already used by the log and the wake-word chip respectively.
 enum {
     SYNC, MODEL, REVISION, SIM_QUERY, REG_QUERY, SIGNAL_QUERY,
-    ATTACH_QUERY, CONTEXT_QUERY, ACTIVE_QUERY, ADDRESS_QUERY, DONE
+    ATTACH_QUERY, CONTEXT_QUERY, ACTIVE_QUERY, ADDRESS_QUERY, DNS_QUERY, DONE
 };
 static const char *const commands[] = {
     "AT", "AT+CGMM", "AT+CGMR", "AT+CPIN?", "AT+CEREG?", "AT+CSQ",
-    "AT+CGATT?", "AT+CGDCONT?", "AT+CGACT?", "AT+CGPADDR"
+    "AT+CGATT?", "AT+CGDCONT?", "AT+CGACT?", "AT+CGPADDR",
+    "AT+MDNSGIP=\"joyinside.com\",1"
 };
 enum { SIM_TRIES = 10, SIM_INTERVAL_MS = 2000, REG_TRIES = 25, REG_INTERVAL_MS = 5000 };
+enum { DNS_TIMEOUT_MS = 130000 };
 enum { SIM_UNAVAILABLE, SIM_READY, SIM_INITIALIZING };
 static u8 modem_rx_dma[1024] __attribute__((aligned(4)));
 static u8 modem_rx_chunk[128];
-static u8 modem_tx[16] __attribute__((aligned(4)));
+static u8 modem_tx[64] __attribute__((aligned(4)));
 static volatile u8 rx_overflow;
 static u32 rx_bytes;
 static u8 rx_prefix[48];
@@ -30,8 +32,10 @@ static u8 sim_state, reg_status;
 static u8 attach_state = 0xff;
 static u8 active_contexts[32];
 static u8 active_lines, active_context_count, address_lines, config_lines;
-static u8 active_context_has_address;
+static u8 active_context_has_address, cid1_has_address;
+static u8 dns_command_ok, dns_result;
 static char pdp_ip1[48], pdp_ip2[48];
+static char dns_domain[256], dns_ip[48];
 static char line[256];
 static unsigned used;
 static u8 drop_line;
@@ -64,9 +68,10 @@ static void finish_probe(const char *reason)
         printf("[4G] RX hex %s\n", row);
     }
     if (reason) {
-        printf("[4G] FAIL cmd=%s reason=%s\n", commands[step], reason);
+        printf("[4G] FAIL cmd=%s reason=%s\n",
+               step == DONE ? "AT+MDNSGIP" : commands[step], reason);
     } else {
-        puts("[4G] PASS packet data context IP\n");
+        puts("[4G] PASS DNS joyinside.com\n");
     }
 }
 
@@ -169,7 +174,7 @@ static void accept_numeric_reply(const char *p)
     } else if (step == ACTIVE_QUERY && *p == '\0' && second <= 1) {
         if (++active_lines == 1) {
             memset(active_contexts, 0, sizeof(active_contexts));
-            active_context_has_address = 0;
+            active_context_has_address = cid1_has_address = 0;
             active_context_count = 0;
         }
         active_contexts[first >> 3] |= (u8)(1u << (first & 7));
@@ -327,13 +332,92 @@ static void accept_pdp_address(const char *p)
     if ((active_contexts[cid >> 3] & (1u << (cid & 7))) &&
         (address_is_assigned(pdp_ip1) || address_is_assigned(pdp_ip2))) {
         active_context_has_address = 1;
+        if (cid == 1) {
+            cid1_has_address = 1;
+        }
     }
+}
+
+static int read_quoted_field(const char **cursor, char *value, unsigned capacity)
+{
+    const char *p = skip_spaces(*cursor);
+    if (*p++ != '"') {
+        return 0;
+    }
+    unsigned length = 0;
+    while (*p && *p != '"') {
+        if (length + 1 >= capacity) {
+            return 0;
+        }
+        value[length++] = *p++;
+    }
+    if (*p != '"') {
+        return 0;
+    }
+    value[length] = '\0';
+    *cursor = skip_spaces(p + 1);
+    return 1;
+}
+
+static const char *accept_dns_result(const char *p)
+{
+    if (*p == '"') {
+        if (!read_quoted_field(&p, dns_domain, sizeof(dns_domain))) {
+            return "dns_invalid_result";
+        }
+        if (strcmp(dns_domain, "joyinside.com")) {
+            return NULL;
+        }
+    } else {
+        // The manual also shows an unquoted domain when DNS fails.
+        if (strcmp(p, "joyinside.com")) {
+            return NULL;
+        }
+        strcpy(dns_domain, "joyinside.com");
+        p += strlen(p);
+    }
+    unsigned addresses = 0;
+    int assigned = 0;
+    while (*p == ',') {
+        p++;
+        if (++addresses > 4 || !read_quoted_field(&p, dns_ip, sizeof(dns_ip))) {
+            return "dns_invalid_result";
+        }
+        printf("[4G] dns address%u=%s\n", addresses, dns_ip);
+        assigned |= address_is_assigned(dns_ip);
+    }
+    if (*p) {
+        return "dns_invalid_result";
+    }
+    printf("[4G] dns domain=%s addresses=%u\n", dns_domain, addresses);
+    dns_result = assigned ? 1 : 2;
+    if (dns_command_ok) {
+        if (dns_result == 1) {
+            step = DONE;
+            return NULL;
+        }
+        return "dns_no_address";
+    }
+    return NULL;
 }
 
 // Keep the first handshake milestone and wait for a terminal OK for each
 // query. Reissue the same read-only query while SIM or LTE is starting up.
 static const char *complete_command(void)
 {
+    if (step == DNS_QUERY) {
+        printf("[4G] RX OK cmd=%s\n", commands[step]);
+        waiting = 0;
+        dns_command_ok = 1;
+        if (dns_result) {
+            if (dns_result == 1) {
+                step = DONE;
+                return NULL;
+            }
+            return "dns_no_address";
+        }
+        return NULL;
+    }
     if (step != SYNC && !got_payload &&
         step != CONTEXT_QUERY && step != ACTIVE_QUERY && step != ADDRESS_QUERY) {
         return step <= REVISION ? "missing_identity" : "missing_query_result";
@@ -367,6 +451,10 @@ static const char *complete_command(void)
         if (!active_context_has_address) {
             return "no_active_pdp_ip";
         }
+        puts("[4G] PASS packet data context IP\n");
+        if (!cid1_has_address) {
+            return "cid1_no_active_ip";
+        }
     }
     if (step == REVISION) {
         puts("[4G] PASS AT model revision\n");
@@ -393,7 +481,14 @@ static int sim_start_error(const char *reply)
 
 static const char *accept_line(void)
 {
-    if (!waiting || !strcmp(line, commands[step])) {
+    if (!strcmp(line, commands[step])) {
+        return NULL;
+    }
+    if (step == DNS_QUERY && attempts && (waiting || dns_command_ok) &&
+        !strncmp(line, "+MDNSGIP:", 9)) {
+        return accept_dns_result(skip_spaces(line + 9));
+    }
+    if (!waiting) {
         return NULL;
     }
     if (!strcmp(line, "ERROR") || !strncmp(line, "+CME ERROR", 10)) {
@@ -485,6 +580,13 @@ static void modem_tick(void *priv)
     if (waiting && now - last_send < (step == SYNC ? 1000u : 3000u)) {
         return;
     }
+    if (!waiting && step == DNS_QUERY && dns_command_ok && !dns_result) {
+        if (now - last_send < DNS_TIMEOUT_MS) {
+            return;
+        }
+        finish_probe("dns_timeout");
+        return;
+    }
     if (waiting && (step != SYNC || attempts >= 30)) {
         finish_probe("timeout");
         if (step == SYNC && rx_bytes == 0) {
@@ -503,6 +605,10 @@ static void modem_tick(void *priv)
         return;
     }
     unsigned len = strlen(commands[step]);
+    if (len + 1 > sizeof(modem_tx)) {
+        finish_probe("tx_too_long");
+        return;
+    }
     memcpy(modem_tx, commands[step], len);
     modem_tx[len++] = '\r';
     if (uart_send_bytes(UART_NUM_1, modem_tx, len) != len) {
