@@ -10,7 +10,9 @@
 enum {
     SYNC, MODEL, REVISION, SIM_QUERY, REG_QUERY, SIGNAL_QUERY,
     ATTACH_QUERY, CONTEXT_QUERY, ACTIVE_QUERY, ADDRESS_QUERY, DNS_QUERY,
-    DNS_WS_QUERY, TCP_OPEN, TCP_CLOSE, DONE
+    DNS_WS_QUERY, TCP_OPEN, TCP_CLOSE, CLOCK_QUERY, TIMEZONE_QUERY, SSL_CAPABILITIES,
+    SSL_AUTH, SSL_CERT, SSL_VERSION, SSL_IGNORESTAMP, SSL_IGNOREVERIFY, SSL_SNI,
+    SSL_SOCKET, SSL_CERT_LIST, DONE
 };
 static char tcp_open_command[96];
 static const char *const commands[] = {
@@ -19,7 +21,18 @@ static const char *const commands[] = {
     "AT+MDNSGIP=\"joyinside.com\",1",
     "AT+MDNSGIP=\"ws.joyinside.com\",1",
     tcp_open_command,
-    "AT+MIPCLOSE=0"
+    "AT+MIPCLOSE=0",
+    "AT+CCLK?",
+    "AT+CTZU?",
+    "AT+MSSLCFG=?",
+    "AT+MSSLCFG=\"auth\",0",
+    "AT+MSSLCFG=\"cert\",0",
+    "AT+MSSLCFG=\"version\",0",
+    "AT+MSSLCFG=\"ignorestamp\",0",
+    "AT+MSSLCFG=\"ignoreverify\",0",
+    "AT+MSSLCFG=\"sni\",0",
+    "AT+MIPCFG=\"ssl\",0",
+    "AT+MSSLLIST=1"
 };
 enum { SIM_TRIES = 10, SIM_INTERVAL_MS = 2000, REG_TRIES = 25, REG_INTERVAL_MS = 5000 };
 enum { DNS_TIMEOUT_MS = 130000, TCP_TIMEOUT_MS = 65000 };
@@ -39,6 +52,7 @@ static u8 active_contexts[32];
 static u8 active_lines, active_context_count, address_lines, config_lines;
 static u8 active_context_has_address, cid1_has_address;
 static u8 async_command_ok, async_result, tcp_disconnected;
+static u8 diagnostic_errors;
 static char pdp_ip1[48], pdp_ip2[48];
 static char dns_domain[256], dns_ip[48], dns_ws_ipv4[16];
 static const char *open_failure;
@@ -80,7 +94,7 @@ static void finish_probe(const char *reason)
         printf("[4G] FAIL cmd=%s reason=%s\n",
                step == DONE ? commands[TCP_OPEN] : commands[step], reason);
     } else {
-        puts("[4G] PASS TCP close id=0\n");
+        printf("[4G] TLS diagnostic END errors=%u\n", (unsigned)diagnostic_errors);
     }
 }
 
@@ -398,12 +412,17 @@ static const char *complete_async_result(void)
     } else if (step == TCP_OPEN) {
         puts("[4G] PASS TCP ws.joyinside.com:443 id=0\n");
     }
+    if (step == TCP_CLOSE) {
+        if (open_failure) {
+            puts("[4G] TCP cleanup closed id=0\n");
+            step = DONE;
+            return open_failure;
+        }
+        puts("[4G] PASS TCP close id=0\n");
+        puts("[4G] TLS diagnostic BEGIN read-only\n");
+    }
     step++;
     attempts = async_command_ok = async_result = 0;
-    if (step == DONE && open_failure) {
-        puts("[4G] TCP cleanup closed id=0\n");
-        return open_failure;
-    }
     return NULL;
 }
 
@@ -489,6 +508,12 @@ static const char *accept_tcp_result(const char *p)
 // query. Reissue the same read-only query while SIM or LTE is starting up.
 static const char *complete_command(void)
 {
+    if (step >= CLOCK_QUERY && step < DONE) {
+        printf("[4G] diagnostic cmd=%s result=OK\n", commands[step]);
+        waiting = attempts = 0;
+        step++;
+        return NULL;
+    }
     if (step >= DNS_QUERY && step <= TCP_CLOSE) {
         printf("[4G] RX OK cmd=%s\n", commands[step]);
         waiting = 0;
@@ -601,6 +626,13 @@ static const char *accept_line(void)
     }
     if (!strcmp(line, "ERROR") || !strncmp(line, "+CME ERROR", 10)) {
         printf("[4G] RX %s\n", line);
+        if (step >= CLOCK_QUERY && step < DONE) {
+            printf("[4G] diagnostic cmd=%s result=%s\n", commands[step], line);
+            diagnostic_errors++;
+            waiting = attempts = 0;
+            step++;
+            return NULL;
+        }
         if (step == TCP_OPEN && async_result == 1) {
             close_after_open_failure("modem_error");
             return NULL;
@@ -614,7 +646,9 @@ static const char *accept_line(void)
     if (!strcmp(line, "OK")) {
         return complete_command();
     }
-    if (step == SIM_QUERY && !strncmp(line, "+CPIN:", 6)) {
+    if (step >= CLOCK_QUERY && step < DONE) {
+        printf("[4G] diagnostic cmd=%s RX %s\n", commands[step], line);
+    } else if (step == SIM_QUERY && !strncmp(line, "+CPIN:", 6)) {
         const char *value = skip_spaces(line + 6);
         if (*value) {
             printf("[4G] sim=%s\n", value);
@@ -680,6 +714,10 @@ static void modem_tick(void *priv)
                     finish_probe(err);
                     return;
                 }
+            }
+            if (drop_line && waiting && step >= CLOCK_QUERY && step < DONE) {
+                finish_probe("diagnostic_line_invalid_or_too_long");
+                return;
             }
             used = drop_line = 0;
         } else if ((c < 32 && c != '\t') || c > 126 || used >= sizeof(line) - 1) {
