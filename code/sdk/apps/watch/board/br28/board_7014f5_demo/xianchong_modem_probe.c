@@ -9,19 +9,24 @@
 // are already used by the log and the wake-word chip respectively.
 enum {
     SYNC, MODEL, REVISION, SIM_QUERY, REG_QUERY, SIGNAL_QUERY,
-    ATTACH_QUERY, CONTEXT_QUERY, ACTIVE_QUERY, ADDRESS_QUERY, DNS_QUERY, DONE
+    ATTACH_QUERY, CONTEXT_QUERY, ACTIVE_QUERY, ADDRESS_QUERY, DNS_QUERY,
+    DNS_WS_QUERY, TCP_OPEN, TCP_CLOSE, DONE
 };
+static char tcp_open_command[96];
 static const char *const commands[] = {
     "AT", "AT+CGMM", "AT+CGMR", "AT+CPIN?", "AT+CEREG?", "AT+CSQ",
     "AT+CGATT?", "AT+CGDCONT?", "AT+CGACT?", "AT+CGPADDR",
-    "AT+MDNSGIP=\"joyinside.com\",1"
+    "AT+MDNSGIP=\"joyinside.com\",1",
+    "AT+MDNSGIP=\"ws.joyinside.com\",1",
+    tcp_open_command,
+    "AT+MIPCLOSE=0"
 };
 enum { SIM_TRIES = 10, SIM_INTERVAL_MS = 2000, REG_TRIES = 25, REG_INTERVAL_MS = 5000 };
-enum { DNS_TIMEOUT_MS = 130000 };
+enum { DNS_TIMEOUT_MS = 130000, TCP_TIMEOUT_MS = 65000 };
 enum { SIM_UNAVAILABLE, SIM_READY, SIM_INITIALIZING };
 static u8 modem_rx_dma[1024] __attribute__((aligned(4)));
 static u8 modem_rx_chunk[128];
-static u8 modem_tx[64] __attribute__((aligned(4)));
+static u8 modem_tx[96] __attribute__((aligned(4)));
 static volatile u8 rx_overflow;
 static u32 rx_bytes;
 static u8 rx_prefix[48];
@@ -33,9 +38,10 @@ static u8 attach_state = 0xff;
 static u8 active_contexts[32];
 static u8 active_lines, active_context_count, address_lines, config_lines;
 static u8 active_context_has_address, cid1_has_address;
-static u8 dns_command_ok, dns_result;
+static u8 async_command_ok, async_result, tcp_disconnected;
 static char pdp_ip1[48], pdp_ip2[48];
-static char dns_domain[256], dns_ip[48];
+static char dns_domain[256], dns_ip[48], dns_ws_ipv4[16];
+static const char *open_failure;
 static char line[256];
 static unsigned used;
 static u8 drop_line;
@@ -68,10 +74,13 @@ static void finish_probe(const char *reason)
         printf("[4G] RX hex %s\n", row);
     }
     if (reason) {
+        if (open_failure && step != DONE) {
+            printf("[4G] FAIL cmd=%s reason=%s\n", commands[TCP_OPEN], open_failure);
+        }
         printf("[4G] FAIL cmd=%s reason=%s\n",
-               step == DONE ? "AT+MDNSGIP" : commands[step], reason);
+               step == DONE ? commands[TCP_OPEN] : commands[step], reason);
     } else {
-        puts("[4G] PASS DNS joyinside.com\n");
+        puts("[4G] PASS TCP close id=0\n");
     }
 }
 
@@ -359,25 +368,68 @@ static int read_quoted_field(const char **cursor, char *value, unsigned capacity
     return 1;
 }
 
+static void close_after_open_failure(const char *reason);
+
+static const char *complete_async_result(void)
+{
+    if (!async_command_ok || !async_result) {
+        return NULL;
+    }
+    if (async_result == 3) {
+        puts("[4G] PASS DNS ws.joyinside.com\n");
+        return "dns_no_ipv4";
+    }
+    if (async_result == 2) {
+        if (step == DNS_QUERY || step == DNS_WS_QUERY) {
+            return "dns_no_address";
+        }
+        return step == TCP_OPEN ? "tcp_open_failed" : "tcp_close_failed";
+    }
+    if (step == TCP_OPEN && tcp_disconnected) {
+        close_after_open_failure("tcp_disconnected");
+        return NULL;
+    }
+    if (step == DNS_QUERY) {
+        puts("[4G] PASS DNS joyinside.com\n");
+    } else if (step == DNS_WS_QUERY) {
+        puts("[4G] PASS DNS ws.joyinside.com\n");
+        snprintf(tcp_open_command, sizeof(tcp_open_command),
+                 "AT+MIPOPEN=0,\"TCP\",\"%s\",443,60,0", dns_ws_ipv4);
+    } else if (step == TCP_OPEN) {
+        puts("[4G] PASS TCP ws.joyinside.com:443 id=0\n");
+    }
+    step++;
+    attempts = async_command_ok = async_result = 0;
+    if (step == DONE && open_failure) {
+        puts("[4G] TCP cleanup closed id=0\n");
+        return open_failure;
+    }
+    return NULL;
+}
+
 static const char *accept_dns_result(const char *p)
 {
+    const char *domain = step == DNS_QUERY ? "joyinside.com" : "ws.joyinside.com";
     if (*p == '"') {
         if (!read_quoted_field(&p, dns_domain, sizeof(dns_domain))) {
             return "dns_invalid_result";
         }
-        if (strcmp(dns_domain, "joyinside.com")) {
+        if (strcmp(dns_domain, domain)) {
             return NULL;
         }
     } else {
         // The manual also shows an unquoted domain when DNS fails.
-        if (strcmp(p, "joyinside.com")) {
+        if (strcmp(p, domain)) {
             return NULL;
         }
-        strcpy(dns_domain, "joyinside.com");
+        strcpy(dns_domain, domain);
         p += strlen(p);
     }
     unsigned addresses = 0;
     int assigned = 0;
+    if (step == DNS_WS_QUERY) {
+        dns_ws_ipv4[0] = '\0';
+    }
     while (*p == ',') {
         p++;
         if (++addresses > 4 || !read_quoted_field(&p, dns_ip, sizeof(dns_ip))) {
@@ -385,38 +437,63 @@ static const char *accept_dns_result(const char *p)
         }
         printf("[4G] dns address%u=%s\n", addresses, dns_ip);
         assigned |= address_is_assigned(dns_ip);
+        if (step == DNS_WS_QUERY && !dns_ws_ipv4[0] && ipv4_address_is_assigned(dns_ip)) {
+            strcpy(dns_ws_ipv4, dns_ip);
+        }
     }
     if (*p) {
         return "dns_invalid_result";
     }
     printf("[4G] dns domain=%s addresses=%u\n", dns_domain, addresses);
-    dns_result = assigned ? 1 : 2;
-    if (dns_command_ok) {
-        if (dns_result == 1) {
-            step = DONE;
-            return NULL;
-        }
-        return "dns_no_address";
+    async_result = assigned ? 1 : 2;
+    if (step == DNS_WS_QUERY && assigned && !dns_ws_ipv4[0]) {
+        async_result = 3;
     }
-    return NULL;
+    return complete_async_result();
+}
+
+static const char *accept_tcp_result(const char *p)
+{
+    int id = read_field(&p);
+    if (id < 0) {
+        return "tcp_invalid_result";
+    }
+    if (id != 0) {
+        return NULL;
+    }
+    int failed = 0;
+    const char *result = "0";
+    if (*p == ',') {
+        p = skip_spaces(p + 1);
+        result = p;
+        if (*p < '0' || *p > '9') {
+            return "tcp_invalid_result";
+        }
+        while (*p >= '0' && *p <= '9') {
+            failed |= *p++ != '0';
+        }
+        p = skip_spaces(p);
+    } else if (step == TCP_OPEN) {
+        return "tcp_invalid_result";
+    }
+    if (*p) {
+        return "tcp_invalid_result";
+    }
+    printf("[4G] tcp %s id=0 result=%s\n",
+           step == TCP_OPEN ? "open" : "close", result);
+    async_result = failed ? 2 : 1;
+    return complete_async_result();
 }
 
 // Keep the first handshake milestone and wait for a terminal OK for each
 // query. Reissue the same read-only query while SIM or LTE is starting up.
 static const char *complete_command(void)
 {
-    if (step == DNS_QUERY) {
+    if (step >= DNS_QUERY && step <= TCP_CLOSE) {
         printf("[4G] RX OK cmd=%s\n", commands[step]);
         waiting = 0;
-        dns_command_ok = 1;
-        if (dns_result) {
-            if (dns_result == 1) {
-                step = DONE;
-                return NULL;
-            }
-            return "dns_no_address";
-        }
-        return NULL;
+        async_command_ok = 1;
+        return complete_async_result();
     }
     if (step != SYNC && !got_payload &&
         step != CONTEXT_QUERY && step != ACTIVE_QUERY && step != ADDRESS_QUERY) {
@@ -479,20 +556,55 @@ static int sim_start_error(const char *reply)
            !strcmp(value, "SIM not ready");
 }
 
+static void close_after_open_failure(const char *reason)
+{
+    open_failure = reason;
+    printf("[4G] TCP open uncertain reason=%s, attempting close id=0\n", reason);
+    step = TCP_CLOSE;
+    waiting = attempts = async_command_ok = async_result = 0;
+}
+
 static const char *accept_line(void)
 {
     if (!strcmp(line, commands[step])) {
         return NULL;
     }
-    if (step == DNS_QUERY && attempts && (waiting || dns_command_ok) &&
-        !strncmp(line, "+MDNSGIP:", 9)) {
-        return accept_dns_result(skip_spaces(line + 9));
+    if ((step == TCP_OPEN || step == TCP_CLOSE) &&
+        !strncmp(line, "+MIPURC:", 8)) {
+        const char *p = skip_spaces(line + 8);
+        if (!strncmp(p, "\"disconn\",", 10)) {
+            p += 10;
+            int id = read_field(&p);
+            if (id == 0) {
+                printf("[4G] tcp disconnected id=0 details=%s\n", p);
+                if (step == TCP_OPEN && attempts) {
+                    tcp_disconnected = 1;
+                }
+            }
+        }
+    }
+    if (step >= DNS_QUERY && step <= TCP_CLOSE && attempts &&
+        (waiting || async_command_ok)) {
+        if ((step == DNS_QUERY || step == DNS_WS_QUERY) &&
+            !strncmp(line, "+MDNSGIP:", 9)) {
+            return accept_dns_result(skip_spaces(line + 9));
+        }
+        if (step == TCP_OPEN && !strncmp(line, "+MIPOPEN:", 9)) {
+            return accept_tcp_result(skip_spaces(line + 9));
+        }
+        if (step == TCP_CLOSE && !strncmp(line, "+MIPCLOSE:", 10)) {
+            return accept_tcp_result(skip_spaces(line + 10));
+        }
     }
     if (!waiting) {
         return NULL;
     }
     if (!strcmp(line, "ERROR") || !strncmp(line, "+CME ERROR", 10)) {
         printf("[4G] RX %s\n", line);
+        if (step == TCP_OPEN && async_result == 1) {
+            close_after_open_failure("modem_error");
+            return NULL;
+        }
         if (step == SIM_QUERY && sim_start_error(line)) {
             waiting = got_payload = 0;
             return attempts < SIM_TRIES ? NULL : "sim_query_failed";
@@ -580,14 +692,22 @@ static void modem_tick(void *priv)
     if (waiting && now - last_send < (step == SYNC ? 1000u : 3000u)) {
         return;
     }
-    if (!waiting && step == DNS_QUERY && dns_command_ok && !dns_result) {
-        if (now - last_send < DNS_TIMEOUT_MS) {
+    if (!waiting && step >= DNS_QUERY && step <= TCP_CLOSE && async_command_ok) {
+        u32 timeout = step <= DNS_WS_QUERY ? DNS_TIMEOUT_MS : TCP_TIMEOUT_MS;
+        if (now - last_send < timeout) {
             return;
         }
-        finish_probe("dns_timeout");
+        if (step == TCP_OPEN) {
+            close_after_open_failure("tcp_timeout");
+        } else {
+            finish_probe(step <= DNS_WS_QUERY ? "dns_timeout" : "tcp_timeout");
+        }
         return;
     }
     if (waiting && (step != SYNC || attempts >= 30)) {
+        if (step == TCP_OPEN) {
+            puts("[4G] TCP open command timed out; connection state unknown\n");
+        }
         finish_probe("timeout");
         if (step == SYNC && rx_bytes == 0) {
             start_pb4_scope();
