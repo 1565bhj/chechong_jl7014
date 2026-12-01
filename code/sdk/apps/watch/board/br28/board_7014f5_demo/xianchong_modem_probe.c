@@ -12,8 +12,35 @@ enum {
     ATTACH_QUERY, CONTEXT_QUERY, ACTIVE_QUERY, ADDRESS_QUERY, DNS_QUERY,
     DNS_WS_QUERY, TCP_OPEN, TCP_CLOSE, CLOCK_QUERY, TIMEZONE_QUERY, SSL_CAPABILITIES,
     SSL_AUTH, SSL_CERT, SSL_VERSION, SSL_IGNORESTAMP, SSL_IGNOREVERIFY, SSL_SNI,
-    SSL_SOCKET, SSL_CERT_LIST, DONE
+    SSL_SOCKET, SSL_CERT_LIST, CA_WRITE, CA_READ, DONE
 };
+// Windows ROOT GlobalSign Root CA - R3. DER SHA-256:
+// cbb522d7b7f127ad6a0113865bdf1cd4102e7d0759af635a7cf4720dc963c53b
+// The UART DMA reads the entire PEM from aligned, writable memory.
+static char root_ca_pem[] __attribute__((aligned(4))) =
+    "-----BEGIN CERTIFICATE-----\r\n"
+    "MIIDXzCCAkegAwIBAgILBAAAAAABIVhTCKIwDQYJKoZIhvcNAQELBQAwTDEgMB4G\r\n"
+    "A1UECxMXR2xvYmFsU2lnbiBSb290IENBIC0gUjMxEzARBgNVBAoTCkdsb2JhbFNp\r\n"
+    "Z24xEzARBgNVBAMTCkdsb2JhbFNpZ24wHhcNMDkwMzE4MTAwMDAwWhcNMjkwMzE4\r\n"
+    "MTAwMDAwWjBMMSAwHgYDVQQLExdHbG9iYWxTaWduIFJvb3QgQ0EgLSBSMzETMBEG\r\n"
+    "A1UEChMKR2xvYmFsU2lnbjETMBEGA1UEAxMKR2xvYmFsU2lnbjCCASIwDQYJKoZI\r\n"
+    "hvcNAQEBBQADggEPADCCAQoCggEBAMwldpB5BngiFvXAg7aEyiie/QV2EcWtiHL8\r\n"
+    "RgJDx7KKnQRfJMsuS+FggkbhUqsMgUdwbN1k0ev1LKMPgj0MK66X17YUhhB5uzsT\r\n"
+    "gHeMCOFJ0mpiLx9e+pZo34knlTifBtc+ycsmWQ1z3rDI6SYOgxXG71uL0gRgykmm\r\n"
+    "KPZpO/bLyCiR5Z2KYVc3rHQU3HTgOu5yLy6c+9C7v/U9AOEGM+iCK65TpjoWc4zd\r\n"
+    "QQ4gOsC0p6Hpsk+QLjJg6VfLuQSSaGjlOCZgdbKfd/+RFO+uIEn8rUAVSNECMWEZ\r\n"
+    "XriX7613t2Saer9fwRPvm2L7DWzgVGkWqQPabumDk3F2xmmFghcCAwEAAaNCMEAw\r\n"
+    "DgYDVR0PAQH/BAQDAgEGMA8GA1UdEwEB/wQFMAMBAf8wHQYDVR0OBBYEFI/wS3+o\r\n"
+    "LkUkrk1Q+mOai97i3Ru8MA0GCSqGSIb3DQEBCwUAA4IBAQBLQNvAUKr+yAzv95ZU\r\n"
+    "RUm7lgAJQayzE4aGKAczymvmdLm6AC2upArT9fHxD4q/c2dKg8dEe3jgr25sbwMp\r\n"
+    "jjM5RcOO5LlXbKr8EpbsU8Yt5CRsuZRj+9xTaGdWPoO4zzUhw8lo/s7awlOqzJCK\r\n"
+    "6fBdRoyV3XpYKBovHd7NADdBj+1EbddTKJd+82cEHhXXipa0095MJ6RMG3NzdvQX\r\n"
+    "mcIfeg7jLQitChws/zyrVQ4PkX4268NXSb7hLi18YIvDQVETI53O9zJrlAGomecs\r\n"
+    "Mx86OyXShkDOOyyGeMlhLxS67ttVb9+E7gUJTb0o2HLO02JQZR7rkpeDMdmztcpH\r\n"
+    "WD9f\r\n"
+    "-----END CERTIFICATE-----\r\n";
+#define ROOT_CA_NAME "xc_gsr3.cer"
+static char ca_write_command[64];
 static char tcp_open_command[96];
 static const char *const commands[] = {
     "AT", "AT+CGMM", "AT+CGMR", "AT+CPIN?", "AT+CEREG?", "AT+CSQ",
@@ -32,13 +59,15 @@ static const char *const commands[] = {
     "AT+MSSLCFG=\"ignoreverify\",0",
     "AT+MSSLCFG=\"sni\",0",
     "AT+MIPCFG=\"ssl\",0",
-    "AT+MSSLLIST=1"
+    "AT+MSSLLIST=1",
+    ca_write_command,
+    "AT+MSSLCERTRD=\"" ROOT_CA_NAME "\""
 };
 enum { SIM_TRIES = 10, SIM_INTERVAL_MS = 2000, REG_TRIES = 25, REG_INTERVAL_MS = 5000 };
 enum { DNS_TIMEOUT_MS = 130000, TCP_TIMEOUT_MS = 65000 };
 enum { SIM_UNAVAILABLE, SIM_READY, SIM_INITIALIZING };
-static u8 modem_rx_dma[1024] __attribute__((aligned(4)));
-static u8 modem_rx_chunk[128];
+static u8 modem_rx_dma[2048] __attribute__((aligned(4)));
+static u8 modem_rx_chunk[256];
 static u8 modem_tx[96] __attribute__((aligned(4)));
 static volatile u8 rx_overflow;
 static u32 rx_bytes;
@@ -53,6 +82,9 @@ static u8 active_lines, active_context_count, address_lines, config_lines;
 static u8 active_context_has_address, cid1_has_address;
 static u8 async_command_ok, async_result, tcp_disconnected;
 static u8 diagnostic_errors;
+static u8 ca_exists, ca_prompt, ca_sent, ca_read_header;
+static unsigned ca_read_bytes;
+static u32 ca_read_activity;
 static char pdp_ip1[48], pdp_ip2[48];
 static char dns_domain[256], dns_ip[48], dns_ws_ipv4[16];
 static const char *open_failure;
@@ -94,7 +126,7 @@ static void finish_probe(const char *reason)
         printf("[4G] FAIL cmd=%s reason=%s\n",
                step == DONE ? commands[TCP_OPEN] : commands[step], reason);
     } else {
-        printf("[4G] TLS diagnostic END errors=%u\n", (unsigned)diagnostic_errors);
+        puts("[4G] PASS CA readback " ROOT_CA_NAME "\n");
     }
 }
 
@@ -382,6 +414,60 @@ static int read_quoted_field(const char **cursor, char *value, unsigned capacity
     return 1;
 }
 
+// Certificate file sizes can exceed the 0..255 range used by numeric AT fields.
+static int certificate_length(const char *p)
+{
+    p = skip_spaces(p);
+    if (*p < '0' || *p > '9') {
+        return -1;
+    }
+    int length = 0;
+    while (*p >= '0' && *p <= '9') {
+        length = 10 * length + (*p++ - '0');
+        if (length > 8192) {
+            return -1;
+        }
+    }
+    return *skip_spaces(p) ? -1 : length;
+}
+
+static const char *accept_certificate_entry(void)
+{
+    const char *p = line;
+    char name[65];
+    if (strncmp(p, "+MSSLLIST:", 10)) {
+        return "ca_list_unexpected";
+    }
+    p += 10;
+    if (!read_quoted_field(&p, name, sizeof(name)) || !*name || *p++ != ',') {
+        return "ca_list_invalid";
+    }
+    int length = certificate_length(p);
+    if (length < 0) {
+        return "ca_list_invalid";
+    }
+    // Do not create an entry if a filename could alias ours on a case-insensitive FS.
+    unsigned i;
+    for (i = 0; name[i]; i++) {
+        if (name[i] == '/' || name[i] == '\\' || name[i] == ':') {
+            return "ca_list_invalid";
+        }
+        if (name[i] >= 'A' && name[i] <= 'Z') {
+            name[i] += 'a' - 'A';
+        }
+    }
+    if (name[i - 1] == ' ' || name[i - 1] == '.') {
+        return "ca_list_invalid";
+    }
+    if (!strcmp(name, ROOT_CA_NAME)) {
+        if (ca_exists || length != sizeof(root_ca_pem) - 1) {
+            return "ca_list_conflict";
+        }
+        ca_exists = 1;
+    }
+    return NULL;
+}
+
 static void close_after_open_failure(const char *reason);
 
 static const char *complete_async_result(void)
@@ -508,9 +594,28 @@ static const char *accept_tcp_result(const char *p)
 // query. Reissue the same read-only query while SIM or LTE is starting up.
 static const char *complete_command(void)
 {
-    if (step >= CLOCK_QUERY && step < DONE) {
+    if (step == CA_WRITE || step == CA_READ) {
+        if (step == CA_WRITE && !ca_sent) {
+            return "ca_missing_prompt";
+        }
+        if (step == CA_READ && (!ca_read_header || ca_read_bytes != sizeof(root_ca_pem) - 1)) {
+            return "ca_read_incomplete";
+        }
+        waiting = attempts = 0;
+        step++;
+        return NULL;
+    }
+    if (step >= CLOCK_QUERY && step <= SSL_CERT_LIST) {
         printf("[4G] diagnostic cmd=%s result=OK\n", commands[step]);
         waiting = attempts = 0;
+        if (step == SSL_CERT_LIST) {
+            printf("[4G] TLS diagnostic END errors=%u\n", (unsigned)diagnostic_errors);
+            printf("[4G] CA store %s name=%s\n", ca_exists ? "existing" : "new", ROOT_CA_NAME);
+            snprintf(ca_write_command, sizeof(ca_write_command),
+                     "AT+MSSLCERTWR=\"" ROOT_CA_NAME "\",0,%u", (unsigned)sizeof(root_ca_pem) - 1);
+            step = ca_exists ? CA_READ : CA_WRITE;
+            return NULL;
+        }
         step++;
         return NULL;
     }
@@ -626,9 +731,13 @@ static const char *accept_line(void)
     }
     if (!strcmp(line, "ERROR") || !strncmp(line, "+CME ERROR", 10)) {
         printf("[4G] RX %s\n", line);
-        if (step >= CLOCK_QUERY && step < DONE) {
+        if (step >= CLOCK_QUERY && step <= SSL_CERT_LIST) {
             printf("[4G] diagnostic cmd=%s result=%s\n", commands[step], line);
             diagnostic_errors++;
+            if (step == SSL_CERT_LIST) {
+                printf("[4G] TLS diagnostic END errors=%u\n", (unsigned)diagnostic_errors);
+                return "ca_list_failed";
+            }
             waiting = attempts = 0;
             step++;
             return NULL;
@@ -646,8 +755,14 @@ static const char *accept_line(void)
     if (!strcmp(line, "OK")) {
         return complete_command();
     }
-    if (step >= CLOCK_QUERY && step < DONE) {
+    if (step == CA_READ) {
+        return "ca_read_unexpected";
+    }
+    if (step >= CLOCK_QUERY && step <= SSL_CERT_LIST) {
         printf("[4G] diagnostic cmd=%s RX %s\n", commands[step], line);
+        if (step == SSL_CERT_LIST) {
+            return accept_certificate_entry();
+        }
     } else if (step == SIM_QUERY && !strncmp(line, "+CPIN:", 6)) {
         const char *value = skip_spaces(line + 6);
         if (*value) {
@@ -693,6 +808,7 @@ static void modem_tick(void *priv)
         finish_probe(n < 0 ? "rx_error" : "rx_overflow");
         return;
     }
+    u32 now = timer_get_ms();
     // Count bytes delivered by UART1 before text framing, including binary and echo.
     if (n > 0) {
         if (rx_bytes < sizeof(rx_prefix)) {
@@ -703,6 +819,38 @@ static void modem_tick(void *priv)
     }
     for (int i = 0; i < n; i++) {
         u8 c = modem_rx_chunk[i];
+        // MSSLCERTWR's prompt has no terminating newline.
+        if (step == CA_WRITE && waiting && !ca_sent && !used && c == '>') {
+            ca_prompt = 1;
+            continue;
+        }
+        if (step == CA_WRITE && ca_prompt && !used && c == ' ') {
+            continue;
+        }
+        if (step == CA_READ && waiting) {
+            // Match the declared byte count and every PEM byte including CR/LF.
+            // A separate terminal OK is still required after the payload.
+            if (ca_read_header && ca_read_bytes < sizeof(root_ca_pem) - 1) {
+                if (c != (u8)root_ca_pem[ca_read_bytes++]) {
+                    finish_probe("ca_read_mismatch");
+                    return;
+                }
+                ca_read_activity = now;
+                continue;
+            }
+            if (!ca_read_header && !drop_line && c == ',' && used >= 12 &&
+                !memcmp(line, "+MSSLCERTRD:", 12)) {
+                line[used] = 0;
+                if (certificate_length(line + 12) != sizeof(root_ca_pem) - 1) {
+                    finish_probe("ca_read_length");
+                    return;
+                }
+                ca_read_header = 1;
+                ca_read_activity = now;
+                used = 0;
+                continue;
+            }
+        }
         if (c == '\r' || c == '\n') {
             while (used && line[used - 1] == ' ') {
                 used--;
@@ -726,8 +874,27 @@ static void modem_tick(void *priv)
             line[used++] = c == '\t' ? ' ' : c;
         }
     }
-    u32 now = timer_get_ms();
-    if (waiting && now - last_send < (step == SYNC ? 1000u : 3000u)) {
+    if (step == CA_WRITE && waiting && ca_prompt && !ca_sent) {
+        unsigned len = sizeof(root_ca_pem) - 1;
+        if (uart_is_send_complete(UART_NUM_1) != 1 ||
+            uart_send_bytes(UART_NUM_1, root_ca_pem, len) != len) {
+            finish_probe("ca_data_tx_error");
+            return;
+        }
+        ca_sent = 1;
+        last_send = now;
+        printf("[4G] CA sent PEM bytes=%u\n", len);
+        return;
+    }
+    u32 response_timeout = step == SYNC ? 1000u : 3000u;
+    if (step == CA_WRITE || step == CA_READ) {
+        response_timeout = 10000;
+    }
+    if (step == CA_READ && waiting && ca_read_header &&
+        now - last_send < 40000 && now - ca_read_activity < response_timeout) {
+        return;
+    }
+    if (waiting && now - last_send < response_timeout) {
         return;
     }
     if (!waiting && step >= DNS_QUERY && step <= TCP_CLOSE && async_command_ok) {
