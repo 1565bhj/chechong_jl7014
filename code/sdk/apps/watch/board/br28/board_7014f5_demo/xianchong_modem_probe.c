@@ -7,13 +7,18 @@
 
 // U3 main UART0 is on the 1.8 V side of Q1/Q8. JL UART0 and UART2
 // are already used by the log and the wake-word chip respectively.
-enum { SYNC, MODEL, REVISION, SIM_QUERY, SIGNAL_QUERY, REG_QUERY, DONE };
+enum {
+    SYNC, MODEL, REVISION, SIM_QUERY, REG_QUERY, SIGNAL_QUERY,
+    ATTACH_QUERY, CONTEXT_QUERY, ACTIVE_QUERY, ADDRESS_QUERY, DONE
+};
 static const char *const commands[] = {
-    "AT", "AT+CGMM", "AT+CGMR", "AT+CPIN?", "AT+CSQ", "AT+CEREG?"
+    "AT", "AT+CGMM", "AT+CGMR", "AT+CPIN?", "AT+CEREG?", "AT+CSQ",
+    "AT+CGATT?", "AT+CGDCONT?", "AT+CGACT?", "AT+CGPADDR"
 };
 enum { SIM_TRIES = 10, SIM_INTERVAL_MS = 2000, REG_TRIES = 25, REG_INTERVAL_MS = 5000 };
 enum { SIM_UNAVAILABLE, SIM_READY, SIM_INITIALIZING };
 static u8 modem_rx_dma[1024] __attribute__((aligned(4)));
+static u8 modem_rx_chunk[128];
 static u8 modem_tx[16] __attribute__((aligned(4)));
 static volatile u8 rx_overflow;
 static u32 rx_bytes;
@@ -22,7 +27,12 @@ static u16 probe_timer;
 static u32 last_send;
 static u8 step, attempts, waiting, got_payload;
 static u8 sim_state, reg_status;
-static char line[160];
+static u8 attach_state = 0xff;
+static u8 active_contexts[32];
+static u8 active_lines, active_context_count, address_lines, config_lines;
+static u8 active_context_has_address;
+static char pdp_ip1[48], pdp_ip2[48];
+static char line[256];
 static unsigned used;
 static u8 drop_line;
 static u8 pb4_intervals;
@@ -56,7 +66,7 @@ static void finish_probe(const char *reason)
     if (reason) {
         printf("[4G] FAIL cmd=%s reason=%s\n", commands[step], reason);
     } else {
-        puts("[4G] PASS SIM LTE registration\n");
+        puts("[4G] PASS packet data context IP\n");
     }
 }
 
@@ -114,7 +124,7 @@ static int read_field(const char **cursor)
     unsigned value = 0;
     do {
         value = value * 10 + (*p++ - '0');
-        if (value > 99) {
+        if (value > 255) {
             return -1;
         }
     } while (*p >= '0' && *p <= '9');
@@ -125,7 +135,19 @@ static int read_field(const char **cursor)
 static void accept_numeric_reply(const char *p)
 {
     int first = read_field(&p);
-    if (first < 0 || *p != ',') {
+    if (first < 0) {
+        return;
+    }
+    if (step == ATTACH_QUERY) {
+        if (*p || first > 1) {
+            return;
+        }
+        attach_state = (u8)first;
+        printf("[4G] packet attached=%d\n", first);
+        got_payload = 1;
+        return;
+    }
+    if (*p != ',') {
         return;
     }
     p++;
@@ -138,21 +160,111 @@ static void accept_numeric_reply(const char *p)
             return;
         }
         printf("[4G] csq rssi=%d ber=%d\n", first, second);
-    } else {
+    } else if (step == REG_QUERY) {
         if ((*p && *p != ',') || first > 5 || second > 10) {
             return;
         }
         reg_status = second;
         printf("[4G] cereg stat=%d\n", second);
+    } else if (step == ACTIVE_QUERY && *p == '\0' && second <= 1) {
+        if (++active_lines == 1) {
+            memset(active_contexts, 0, sizeof(active_contexts));
+            active_context_has_address = 0;
+            active_context_count = 0;
+        }
+        active_contexts[first >> 3] |= (u8)(1u << (first & 7));
+        printf("[4G] pdp active cid=%d state=%d\n", first, second);
+        if (!second) {
+            active_contexts[first >> 3] &= (u8)~(1u << (first & 7));
+        } else {
+            active_context_count++;
+        }
+    } else {
+        return;
     }
     got_payload = 1;
+}
+
+static int read_address_field(const char **cursor, char *value, unsigned capacity)
+{
+    const char *p = skip_spaces(*cursor);
+    unsigned used = 0;
+    if (*p == '"') {
+        p++;
+        while (*p && *p != '"') {
+            if (used + 1 < capacity) {
+                value[used++] = *p;
+            }
+            p++;
+        }
+        if (*p != '"') {
+            return 0;
+        }
+        p++;
+    } else {
+        while (*p && *p != ',') {
+            if (used + 1 < capacity) {
+                value[used++] = *p;
+            }
+            p++;
+        }
+        while (used && value[used - 1] == ' ') {
+            used--;
+        }
+    }
+    value[used] = '\0';
+    *cursor = skip_spaces(p);
+    return 1;
+}
+
+static int address_is_assigned(const char *address)
+{
+    for (; *address; address++) {
+        if ((*address >= '1' && *address <= '9') ||
+            (*address >= 'a' && *address <= 'f') ||
+            (*address >= 'A' && *address <= 'F')) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static void accept_pdp_address(const char *p)
+{
+    int cid = read_field(&p);
+    if (cid < 0 || cid > 255) {
+        return;
+    }
+    pdp_ip1[0] = pdp_ip2[0] = '\0';
+    if (*p == ',') {
+        p++;
+        if (!read_address_field(&p, pdp_ip1, sizeof(pdp_ip1))) {
+            return;
+        }
+        if (*p == ',') {
+            p++;
+            if (!read_address_field(&p, pdp_ip2, sizeof(pdp_ip2))) {
+                return;
+            }
+        }
+    }
+    if (*p) {
+        return;
+    }
+    address_lines++;
+    printf("[4G] pdp addr cid=%d ip1=%s ip2=%s\n", cid, pdp_ip1, pdp_ip2);
+    if ((active_contexts[cid >> 3] & (1u << (cid & 7))) &&
+        (address_is_assigned(pdp_ip1) || address_is_assigned(pdp_ip2))) {
+        active_context_has_address = 1;
+    }
 }
 
 // Keep the first handshake milestone and wait for a terminal OK for each
 // query. Reissue the same read-only query while SIM or LTE is starting up.
 static const char *complete_command(void)
 {
-    if (step != SYNC && !got_payload) {
+    if (step != SYNC && !got_payload &&
+        step != CONTEXT_QUERY && step != ACTIVE_QUERY && step != ADDRESS_QUERY) {
         return step <= REVISION ? "missing_identity" : "missing_query_result";
     }
     printf("[4G] RX OK cmd=%s\n", commands[step]);
@@ -168,6 +280,23 @@ static const char *complete_command(void)
             return "registration_denied";
         }
         return attempts < REG_TRIES ? NULL : "registration_timeout";
+    }
+    if (step == CONTEXT_QUERY) {
+        printf("[4G] pdp config lines=%u\n", (unsigned)config_lines);
+    } else if (step == ACTIVE_QUERY) {
+        printf("[4G] pdp active lines=%u\n", (unsigned)active_lines);
+    } else if (step == ADDRESS_QUERY) {
+        printf("[4G] pdp address lines=%u\n", (unsigned)address_lines);
+        if (attach_state != 1) {
+            return "packet_not_attached";
+        }
+        if (!active_context_count) {
+            return "no_active_pdp";
+        }
+        if (!active_context_has_address) {
+            return "no_active_pdp_ip";
+        }
+        puts("[4G] PASS packet data context IP\n");
     }
     if (step == REVISION) {
         puts("[4G] PASS AT model revision\n");
@@ -224,6 +353,16 @@ static const char *accept_line(void)
         accept_numeric_reply(line + 5);
     } else if (step == REG_QUERY && !strncmp(line, "+CEREG:", 7)) {
         accept_numeric_reply(line + 7);
+    } else if (step == ATTACH_QUERY && !strncmp(line, "+CGATT:", 7)) {
+        accept_numeric_reply(line + 7);
+    } else if (step == CONTEXT_QUERY && !strncmp(line, "+CGDCONT:", 9)) {
+        const char *config = skip_spaces(line + 9);
+        printf("[4G] pdp config %s\n", config);
+        config_lines++;
+    } else if (step == ACTIVE_QUERY && !strncmp(line, "+CGACT:", 7)) {
+        accept_numeric_reply(line + 7);
+    } else if (step == ADDRESS_QUERY && !strncmp(line, "+CGPADDR:", 9)) {
+        accept_pdp_address(line + 9);
     } else if ((step == MODEL || step == REVISION) && line[0] != '+' && line[0] != '^') {
         for (unsigned i = 0; line[i]; i++) {
             if (line[i] >= '0' && line[i] <= '9') {
@@ -238,8 +377,7 @@ static const char *accept_line(void)
 
 static void modem_tick(void *priv)
 {
-    u8 bytes[128];
-    int n = uart_recv_bytes(UART_NUM_1, bytes, sizeof(bytes));
+    int n = uart_recv_bytes(UART_NUM_1, modem_rx_chunk, sizeof(modem_rx_chunk));
     if (n < 0 || rx_overflow) {
         finish_probe(n < 0 ? "rx_error" : "rx_overflow");
         return;
@@ -248,12 +386,12 @@ static void modem_tick(void *priv)
     if (n > 0) {
         if (rx_bytes < sizeof(rx_prefix)) {
             unsigned keep = MIN((unsigned)n, sizeof(rx_prefix) - rx_bytes);
-            memcpy(rx_prefix + rx_bytes, bytes, keep);
+            memcpy(rx_prefix + rx_bytes, modem_rx_chunk, keep);
         }
         rx_bytes += (unsigned)n;
     }
     for (int i = 0; i < n; i++) {
-        u8 c = bytes[i];
+        u8 c = modem_rx_chunk[i];
         if (c == '\r' || c == '\n') {
             while (used && line[used - 1] == ' ') {
                 used--;
