@@ -12,7 +12,8 @@ enum {
     ATTACH_QUERY, CONTEXT_QUERY, ACTIVE_QUERY, ADDRESS_QUERY, DNS_QUERY,
     DNS_WS_QUERY, TCP_OPEN, TCP_CLOSE, CLOCK_QUERY, TIMEZONE_QUERY, SSL_CAPABILITIES,
     SSL_AUTH, SSL_CERT, SSL_VERSION, SSL_IGNORESTAMP, SSL_IGNOREVERIFY, SSL_SNI,
-    SSL_SOCKET, SSL_CERT_LIST, CA_WRITE, CA_READ, TLS_SET, TLS_VERIFY, TLS_OPEN, TLS_CLOSE, DONE
+    SSL_SOCKET, SSL_CERT_LIST, CA_WRITE, CA_READ, TLS_SET, TLS_VERIFY, TLS_OPEN, TLS_CLOSE,
+    TLS_IP_OPEN, TLS_IP_CLOSE, DONE
 };
 // Windows ROOT GlobalSign Root CA - R3. DER SHA-256:
 // cbb522d7b7f127ad6a0113865bdf1cd4102e7d0759af635a7cf4720dc963c53b
@@ -57,6 +58,7 @@ static char tls_config_command[96];
 static unsigned tls_setting;
 static char ca_write_command[64];
 static char tcp_open_command[96];
+static char tls_ip_open_command[64];
 static const char *const commands[] = {
     "AT", "AT+CGMM", "AT+CGMR", "AT+CPIN?", "AT+CEREG?", "AT+CSQ",
     "AT+CGATT?", "AT+CGDCONT?", "AT+CGACT?", "AT+CGPADDR",
@@ -79,11 +81,15 @@ static const char *const commands[] = {
     "AT+MSSLCERTRD=\"" ROOT_CA_NAME "\"",
     tls_config_command, tls_config_command,
     "AT+MIPOPEN=1,\"TCP\",\"ws.joyinside.com\",443,60,0",
+    "AT+MIPCLOSE=1",
+    tls_ip_open_command,
     "AT+MIPCLOSE=1"
 };
 enum { SIM_TRIES = 10, SIM_INTERVAL_MS = 2000, REG_TRIES = 25, REG_INTERVAL_MS = 5000 };
 enum { DNS_TIMEOUT_MS = 130000, TCP_TIMEOUT_MS = 65000, TLS_OPEN_TIMEOUT_MS = 365000 };
 enum { SIM_UNAVAILABLE, SIM_READY, SIM_INITIALIZING };
+enum { ASYNC_PENDING, ASYNC_SUCCESS, ASYNC_FAILURE, DNS_NO_IPV4, TLS_CERT_ERROR, IP_RESULT_CONFLICT };
+enum { IP_QUIET_MS = 100, IP_DRAIN_LIMIT_MS = 3000 };
 static u8 modem_rx_dma[2048] __attribute__((aligned(4)));
 static u8 modem_rx_chunk[256];
 static u8 modem_tx[96] __attribute__((aligned(4)));
@@ -107,6 +113,9 @@ static char pdp_ip1[48], pdp_ip2[48];
 static char dns_domain[256], dns_ip[48], dns_ws_ipv4[16];
 static const char *open_failure;
 static u8 failed_open_step;
+static const char *ip_outcome = "inconclusive", *ip_close_status = "not_attempted";
+static u8 ip_wait_for_quiet;
+static u32 ip_wait_started, ip_last_rx;
 static char line[256];
 static unsigned used;
 static u8 drop_line;
@@ -143,8 +152,9 @@ static void finish_probe(const char *reason)
             printf("[4G] FAIL cmd=%s reason=%s\n", commands[failed_open_step], open_failure);
         }
         printf("[4G] FAIL cmd=%s reason=%s\n", commands[step], reason);
-    } else {
-        puts("[4G] PASS TLS close id=1\n");
+    }
+    if (step >= TLS_IP_OPEN) {
+        printf("[4G] TLS IP literal END outcome=%s close=%s\n", ip_outcome, ip_close_status);
     }
 }
 
@@ -488,22 +498,22 @@ static const char *accept_certificate_entry(void)
 
 static int is_socket_open(void)
 {
-    return step == TCP_OPEN || step == TLS_OPEN;
+    return step == TCP_OPEN || step == TLS_OPEN || step == TLS_IP_OPEN;
 }
 
 static int is_socket_close(void)
 {
-    return step == TCP_CLOSE || step == TLS_CLOSE;
+    return step == TCP_CLOSE || step == TLS_CLOSE || step == TLS_IP_CLOSE;
 }
 
 static int is_async_query(void)
 {
-    return (step >= DNS_QUERY && step <= TCP_CLOSE) || step == TLS_OPEN || step == TLS_CLOSE;
+    return step == DNS_QUERY || step == DNS_WS_QUERY || is_socket_open() || is_socket_close();
 }
 
 static int current_socket_id(void)
 {
-    return step == TLS_OPEN || step == TLS_CLOSE;
+    return step >= TLS_OPEN;
 }
 
 static void prepare_tls_config_command(void)
@@ -546,26 +556,43 @@ static int tls_config_matches(const char *p)
 
 static void close_after_open_failure(const char *reason);
 
+static void wait_for_ip_uart_quiet(void)
+{
+    if (!ip_wait_for_quiet) {
+        ip_wait_for_quiet = 1;
+        ip_wait_started = ip_last_rx = timer_get_ms();
+    }
+}
+
 static const char *complete_async_result(void)
 {
     if (!async_command_ok || !async_result) {
         return NULL;
     }
-    if (async_result == 3) {
+    if (async_result == DNS_NO_IPV4) {
         puts("[4G] PASS DNS ws.joyinside.com\n");
         return "dns_no_ipv4";
     }
-    if (async_result == 2) {
+    if (async_result == IP_RESULT_CONFLICT) {
+        close_after_open_failure("tls_ip_conflicting_results");
+        return NULL;
+    }
+    if (async_result == TLS_CERT_ERROR) {
+        ip_outcome = "certificate_error_752";
+        step = DONE;
+        return NULL;
+    }
+    if (async_result == ASYNC_FAILURE) {
         if (step == DNS_QUERY || step == DNS_WS_QUERY) {
             return "dns_no_address";
         }
         if (current_socket_id() == 1) {
-            return step == TLS_OPEN ? "tls_open_failed" : "tls_close_failed";
+            return is_socket_open() ? "tls_open_failed" : "tls_close_failed";
         }
         return step == TCP_OPEN ? "tcp_open_failed" : "tcp_close_failed";
     }
     if (is_socket_open() && tcp_disconnected) {
-        close_after_open_failure(step == TLS_OPEN ? "tls_disconnected" : "tcp_disconnected");
+        close_after_open_failure(current_socket_id() ? "tls_disconnected" : "tcp_disconnected");
         return NULL;
     }
     if (step == DNS_QUERY) {
@@ -578,20 +605,49 @@ static const char *complete_async_result(void)
         puts("[4G] PASS TCP ws.joyinside.com:443 id=0\n");
     } else if (step == TLS_OPEN) {
         puts("[4G] PASS TLS handshake ws.joyinside.com:443 id=1\n");
+    } else if (step == TLS_IP_OPEN) {
+        ip_outcome = "accepted";
+    } else if (step == TLS_IP_CLOSE) {
+        ip_close_status = "closed";
     }
     if (is_socket_close() && open_failure) {
         printf("[4G] %s cleanup closed id=%d\n",
-               step == TLS_CLOSE ? "TLS" : "TCP", current_socket_id());
+               current_socket_id() ? "TLS" : "TCP", current_socket_id());
         step = failed_open_step;
         return open_failure;
     }
     if (step == TCP_CLOSE) {
         puts("[4G] PASS TCP close id=0\n");
         puts("[4G] TLS diagnostic BEGIN read-only\n");
+    } else if (step == TLS_CLOSE) {
+        puts("[4G] PASS TLS close id=1\n");
+        snprintf(tls_ip_open_command, sizeof(tls_ip_open_command),
+                 "AT+MIPOPEN=1,\"TCP\",\"%s\",443,60,0", dns_ws_ipv4);
+        printf("[4G] TLS IP literal BEGIN target=%s:443 context=1 socket=1\n", dns_ws_ipv4);
+        // The next OPEN reuses id 1. Drain any queued URCs from the domain open/close.
+        wait_for_ip_uart_quiet();
     }
     step++;
-    attempts = async_command_ok = async_result = 0;
+    attempts = async_command_ok = async_result = tcp_disconnected = 0;
     return NULL;
+}
+
+static const char *collect_socket_response(void)
+{
+    if (step == TLS_IP_OPEN && async_result && async_command_ok) {
+        // Keep reading this transaction before classifying or closing the socket.
+        wait_for_ip_uart_quiet();
+        return NULL;
+    }
+    return complete_async_result();
+}
+
+static void record_socket_result(u8 status)
+{
+    if (step == TLS_IP_OPEN && async_result && async_result != status) {
+        status = IP_RESULT_CONFLICT;
+    }
+    async_result = status;
 }
 
 static const char *accept_dns_result(const char *p)
@@ -632,9 +688,9 @@ static const char *accept_dns_result(const char *p)
         return "dns_invalid_result";
     }
     printf("[4G] dns domain=%s addresses=%u\n", dns_domain, addresses);
-    async_result = assigned ? 1 : 2;
+    async_result = assigned ? ASYNC_SUCCESS : ASYNC_FAILURE;
     if (step == DNS_WS_QUERY && assigned && !dns_ws_ipv4[0]) {
-        async_result = 3;
+        async_result = DNS_NO_IPV4;
     }
     return complete_async_result();
 }
@@ -648,7 +704,7 @@ static const char *accept_tcp_result(const char *p)
     if (id != current_socket_id()) {
         return NULL;
     }
-    int failed = 0;
+    u8 status = ASYNC_SUCCESS;
     const char *result = "0";
     if (*p == ',') {
         p = skip_spaces(p + 1);
@@ -656,8 +712,19 @@ static const char *accept_tcp_result(const char *p)
         if (*p < '0' || *p > '9') {
             return "tcp_invalid_result";
         }
+        // Preserve the full modem code for logging; read_field only accepts 0..255.
+        while (*p == '0') {
+            p++;
+        }
+        const char *digits = p;
         while (*p >= '0' && *p <= '9') {
-            failed |= *p++ != '0';
+            p++;
+        }
+        if (p != digits) {
+            status = ASYNC_FAILURE;
+            if (step == TLS_IP_OPEN && p - digits == 3 && !memcmp(digits, "752", 3)) {
+                status = TLS_CERT_ERROR;
+            }
         }
         p = skip_spaces(p);
     } else if (is_socket_open()) {
@@ -668,8 +735,8 @@ static const char *accept_tcp_result(const char *p)
     }
     printf("[4G] %s %s id=%d result=%s\n", id ? "tls" : "tcp",
            is_socket_open() ? "open" : "close", id, result);
-    async_result = failed ? 2 : 1;
-    return complete_async_result();
+    record_socket_result(status);
+    return collect_socket_response();
 }
 
 // Keep the first handshake milestone and wait for a terminal OK for each
@@ -728,7 +795,7 @@ static const char *complete_command(void)
         printf("[4G] RX OK cmd=%s\n", commands[step]);
         waiting = 0;
         async_command_ok = 1;
-        return complete_async_result();
+        return collect_socket_response();
     }
     if (step != SYNC && !got_payload &&
         step != CONTEXT_QUERY && step != ACTIVE_QUERY && step != ADDRESS_QUERY) {
@@ -796,7 +863,7 @@ static void close_after_open_failure(const char *reason)
     open_failure = reason;
     failed_open_step = step;
     printf("[4G] %s open uncertain reason=%s, attempting close id=%d\n",
-           step == TLS_OPEN ? "TLS" : "TCP", reason, current_socket_id());
+           current_socket_id() ? "TLS" : "TCP", reason, current_socket_id());
     step++;  // Each open step is followed by its matching close step.
     waiting = attempts = async_command_ok = async_result = 0;
 }
@@ -830,16 +897,24 @@ static const char *accept_line(void)
             return accept_dns_result(skip_spaces(line + 9));
         }
         if (is_socket_open() && !strncmp(line, "+MIPOPEN:", 9)) {
-            return accept_tcp_result(skip_spaces(line + 9));
+            const char *err = accept_tcp_result(skip_spaces(line + 9));
+            if (step == TLS_IP_OPEN && err) {
+                printf("[4G] TLS IP literal invalid response %s\n", line);
+                record_socket_result(IP_RESULT_CONFLICT);
+                return collect_socket_response();
+            }
+            return err;
         }
         if (is_socket_close() && !strncmp(line, "+MIPCLOSE:", 10)) {
             return accept_tcp_result(skip_spaces(line + 10));
         }
     }
-    if (!waiting) {
+    int modem_error = !strcmp(line, "ERROR") || !strncmp(line, "+CME ERROR", 10);
+    // Some modems report a terminal CME instead of a socket result, even after OK.
+    if (!waiting && !(step == TLS_IP_OPEN && async_command_ok && modem_error)) {
         return NULL;
     }
-    if (!strcmp(line, "ERROR") || !strncmp(line, "+CME ERROR", 10)) {
+    if (modem_error) {
         printf("[4G] RX %s\n", line);
         if (step >= CLOCK_QUERY && step <= SSL_CERT_LIST) {
             printf("[4G] diagnostic cmd=%s result=%s\n", commands[step], line);
@@ -852,7 +927,15 @@ static const char *accept_line(void)
             step++;
             return NULL;
         }
-        if (is_socket_open() && async_result == 1) {
+        if (step == TLS_IP_OPEN) {
+            int certificate_error = !strncmp(line, "+CME ERROR:", 11) &&
+                                    !strcmp(skip_spaces(line + 11), "752");
+            record_socket_result(certificate_error ? TLS_CERT_ERROR : ASYNC_FAILURE);
+            waiting = 0;
+            async_command_ok = 1; // A terminal CME/ERROR completes the AT command.
+            return collect_socket_response();
+        }
+        if (is_socket_open() && async_result == ASYNC_SUCCESS) {
             close_after_open_failure("modem_error");
             return NULL;
         }
@@ -985,7 +1068,13 @@ static void modem_tick(void *priv)
                     return;
                 }
             }
-            if (drop_line && waiting && step >= CLOCK_QUERY && step < DONE) {
+            if (drop_line && step == TLS_IP_OPEN && attempts) {
+                puts("[4G] TLS IP literal invalid or overlong line\n");
+                record_socket_result(IP_RESULT_CONFLICT);
+                if (async_command_ok) {
+                    wait_for_ip_uart_quiet();
+                }
+            } else if (drop_line && waiting && step >= CLOCK_QUERY && step < DONE) {
                 finish_probe("diagnostic_line_invalid_or_too_long");
                 return;
             }
@@ -994,6 +1083,33 @@ static void modem_tick(void *priv)
             drop_line = 1;
         } else if (!drop_line) {
             line[used++] = c == '\t' ? ' ' : c;
+        }
+    }
+    if (ip_wait_for_quiet) {
+        now = timer_get_ms();
+        if (n > 0) {
+            ip_last_rx = now;
+        }
+        if (used || drop_line || now - ip_last_rx < IP_QUIET_MS) {
+            if (now - ip_wait_started >= IP_DRAIN_LIMIT_MS) {
+                if (!attempts) {
+                    finish_probe("tls_ip_rx_busy");
+                } else {
+                    // The OPEN command ended, but the remaining stream is ambiguous.
+                    // Discard its partial line and attempt one CLOSE on the next tick.
+                    used = drop_line = ip_wait_for_quiet = 0;
+                    close_after_open_failure("tls_ip_rx_busy");
+                }
+            }
+            return;
+        }
+        ip_wait_for_quiet = 0;
+        if (attempts) {
+            const char *err = complete_async_result();
+            if (err || step == DONE) {
+                finish_probe(err);
+                return;
+            }
         }
     }
     if (step == CA_WRITE && waiting && ca_prompt && !ca_sent) {
@@ -1021,7 +1137,7 @@ static void modem_tick(void *priv)
     }
     if (!waiting && is_async_query() && async_command_ok) {
         u32 timeout = step <= DNS_WS_QUERY ? DNS_TIMEOUT_MS : TCP_TIMEOUT_MS;
-        if (step == TLS_OPEN) {
+        if (is_socket_open() && current_socket_id()) {
             // The modem allows up to 300 seconds for TLS in addition to TCP establishment.
             timeout = TLS_OPEN_TIMEOUT_MS;
         }
@@ -1029,9 +1145,9 @@ static void modem_tick(void *priv)
             return;
         }
         if (is_socket_open()) {
-            close_after_open_failure(step == TLS_OPEN ? "tls_timeout" : "tcp_timeout");
+            close_after_open_failure(current_socket_id() ? "tls_timeout" : "tcp_timeout");
         } else {
-            const char *reason = step == TLS_CLOSE ? "tls_timeout" : "tcp_timeout";
+            const char *reason = current_socket_id() ? "tls_timeout" : "tcp_timeout";
             finish_probe(step <= DNS_WS_QUERY ? "dns_timeout" : reason);
         }
         return;
@@ -1039,7 +1155,7 @@ static void modem_tick(void *priv)
     if (waiting && (step != SYNC || attempts >= 30)) {
         if (is_socket_open()) {
             printf("[4G] %s open command timed out; connection state unknown\n",
-                   step == TLS_OPEN ? "TLS" : "TCP");
+                   current_socket_id() ? "TLS" : "TCP");
         }
         finish_probe("timeout");
         if (step == SYNC && rx_bytes == 0) {
@@ -1064,6 +1180,9 @@ static void modem_tick(void *priv)
     }
     memcpy(modem_tx, commands[step], len);
     modem_tx[len++] = '\r';
+    if (step == TLS_IP_CLOSE) {
+        ip_close_status = "unconfirmed";
+    }
     if (uart_send_bytes(UART_NUM_1, modem_tx, len) != len) {
         finish_probe("tx_error");
         return;
