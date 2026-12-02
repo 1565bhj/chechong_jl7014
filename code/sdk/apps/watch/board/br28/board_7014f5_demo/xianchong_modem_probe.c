@@ -13,7 +13,8 @@ enum {
     DNS_WS_QUERY, TCP_OPEN, TCP_CLOSE, CLOCK_QUERY, TIMEZONE_QUERY, SSL_CAPABILITIES,
     SSL_AUTH, SSL_CERT, SSL_VERSION, SSL_IGNORESTAMP, SSL_IGNOREVERIFY, SSL_SNI,
     SSL_SOCKET, SSL_CERT_LIST, CA_WRITE, CA_READ, TLS_SET, TLS_VERIFY, TLS_OPEN, HTTPS_HEAD,
-    TLS_CLOSE, TLS_559_STATE, TLS_IP_OPEN, TLS_IP_CLOSE, DONE
+    TLS_CLOSE, TLS_559_STATE, NATIVE_CREATE, NATIVE_SSL, NATIVE_VERIFY, NATIVE_CACHE,
+    NATIVE_TIMEOUT, NATIVE_REQUEST, NATIVE_TERM, NATIVE_DELETE, DONE
 };
 // Windows ROOT GlobalSign Root CA - R3. DER SHA-256:
 // cbb522d7b7f127ad6a0113865bdf1cd4102e7d0759af635a7cf4720dc963c53b
@@ -60,7 +61,12 @@ static char tls_config_command[96];
 static unsigned tls_setting;
 static char ca_write_command[64];
 static char tcp_open_command[96];
-static char tls_ip_open_command[64];
+static char native_command[64];
+static const char *const native_formats[] = {
+    "AT+MHTTPCFG=\"ssl\",%d,1,1", "AT+MHTTPCFG=\"ssl\",%d",
+    "AT+MHTTPCFG=\"cached\",%d,1", "AT+MHTTPCFG=\"timeout\",%d,60,30",
+    "AT+MHTTPREQUEST=%d,5,1,\"/\"", "AT+MHTTPTERM=%d", "AT+MHTTPDEL=%d"
+};
 static const char http_request[] = "HEAD / HTTP/1.1\r\nHost: ws.joyinside.com\r\nConnection: close\r\n\r\n";
 static char http_send_command[32 + 2 * sizeof(http_request)];
 static const char *const commands[] = {
@@ -88,14 +94,15 @@ static const char *const commands[] = {
     http_send_command,
     "AT+MIPCLOSE=1",
     "AT+MIPSTATE=1",
-    tls_ip_open_command,
-    "AT+MIPCLOSE=1"
+    "AT+MHTTPCREATE=\"https://ws.joyinside.com:443\"",
+    native_command, native_command, native_command, native_command,
+    native_command, native_command, native_command
 };
 enum { SIM_TRIES = 10, SIM_INTERVAL_MS = 2000, REG_TRIES = 25, REG_INTERVAL_MS = 5000 };
 enum { DNS_TIMEOUT_MS = 130000, TCP_TIMEOUT_MS = 65000, TLS_OPEN_TIMEOUT_MS = 365000 };
 enum { SIM_UNAVAILABLE, SIM_READY, SIM_INITIALIZING };
 enum { ASYNC_PENDING, ASYNC_SUCCESS, ASYNC_FAILURE, DNS_NO_IPV4, ASYNC_CONFLICT };
-enum { IP_UART_QUIET_MS = 100, IP_UART_DRAIN_LIMIT_MS = 3000 };
+enum { NATIVE_REQUEST_TIMEOUT_MS = 100000 };
 enum { HTTP_TIMEOUT_MS = 30000, HTTP_HEADER_LIMIT = 8192, HTTP_CLOSE_GRACE_MS = 3000 };
 static u8 modem_rx_dma[2048] __attribute__((aligned(4)));
 static u8 modem_rx_chunk[256];
@@ -113,10 +120,9 @@ static u8 active_lines, active_context_count, address_lines, config_lines;
 static u8 active_context_has_address, cid1_has_address;
 static u8 async_command_ok, async_result, tcp_disconnected;
 static int tls_open_code;
-static char diag_ip_result[16];
-static const char *diag_close = "not_attempted";
-static u8 ip_drain;
-static u32 ip_drain_start, ip_last_rx;
+static int native_id = -1, native_status, native_err;
+static u8 native_started, native_owned, native_request_ok, native_cleanup_uncertain;
+static const char *native_result = "inconclusive", *native_cleanup = "not_created";
 static u8 diagnostic_errors;
 static u8 ca_exists, ca_prompt, ca_sent, ca_read_header;
 static unsigned ca_read_bytes;
@@ -147,8 +153,27 @@ static void modem_irq(uart_dev port, enum uart_event_v1 event)
     }
 }
 
+static void set_native_step(u8 next)
+{
+    step = next;
+    waiting = attempts = got_payload = 0;
+    if (next >= NATIVE_SSL && next <= NATIVE_DELETE) {
+        snprintf(native_command, sizeof(native_command), native_formats[next - NATIVE_SSL], native_id);
+    }
+}
+
 static void finish_probe(const char *reason)
 {
+    if (reason && native_owned && step < NATIVE_DELETE && strcmp(reason, "modem_restarted")) {
+        printf("[4G] Native HTTPS failure cmd=%s reason=%s\n", commands[step], reason);
+        if (waiting && strcmp(reason, "native_modem_error")) {
+            // A late OK for this command might later look like the cleanup reply.
+            native_cleanup_uncertain = 1;
+        }
+        used = drop_line = 0;
+        set_native_step(step == NATIVE_REQUEST && attempts ? NATIVE_TERM : NATIVE_DELETE);
+        return;
+    }
     sys_timer_del(probe_timer);
     uart_deinit(UART_NUM_1);
     unsigned saved = MIN(rx_bytes, sizeof(rx_prefix));
@@ -180,8 +205,9 @@ static void finish_probe(const char *reason)
         printf("[4G] HTTPS HEAD END outcome=%s status=%u header_bytes=%u close=%s\n",
                passed ? "pass" : "fail", http_status, http_header_bytes, http_close);
     }
-    if (diag_ip_result[0]) {
-        printf("[4G] TLS 559 diagnostic END domain=559 ip=%s close=%s\n", diag_ip_result, diag_close);
+    if (native_started) {
+        printf("[4G] Native HTTPS END socket=559 result=%s status=%d err=%d cleanup=%s\n",
+               native_result, native_status, native_err, native_cleanup);
     }
 }
 
@@ -228,9 +254,7 @@ static const char *skip_spaces(const char *p)
     return p;
 }
 
-// AT+CSQ and AT+CEREG? both start with two decimal fields. Registration
-// URCs have no mode field: their second field, if present, is a quoted TAC.
-static int read_field(const char **cursor)
+static int read_bounded_field(const char **cursor, unsigned limit)
 {
     const char *p = skip_spaces(*cursor);
     if (*p < '0' || *p > '9') {
@@ -239,12 +263,17 @@ static int read_field(const char **cursor)
     unsigned value = 0;
     do {
         value = value * 10 + (*p++ - '0');
-        if (value > 255) {
+        if (value > limit) {
             return -1;
         }
     } while (*p >= '0' && *p <= '9');
     *cursor = skip_spaces(p);
     return value;
+}
+
+static int read_field(const char **cursor)
+{
+    return read_bounded_field(cursor, 255);
 }
 
 static void accept_numeric_reply(const char *p)
@@ -472,18 +501,8 @@ static int read_quoted_field(const char **cursor, char *value, unsigned capacity
 // Data and certificate lengths can exceed the 0..255 range used by numeric AT fields.
 static int data_length(const char *p, int limit)
 {
-    p = skip_spaces(p);
-    if (*p < '0' || *p > '9') {
-        return -1;
-    }
-    int length = 0;
-    while (*p >= '0' && *p <= '9') {
-        length = 10 * length + (*p++ - '0');
-        if (length > limit) {
-            return -1;
-        }
-    }
-    return *skip_spaces(p) ? -1 : length;
+    int value = read_bounded_field(&p, limit);
+    return *p ? -1 : value;
 }
 
 static const char *accept_certificate_entry(void)
@@ -525,12 +544,12 @@ static const char *accept_certificate_entry(void)
 
 static int is_socket_open(void)
 {
-    return step == TCP_OPEN || step == TLS_OPEN || step == TLS_IP_OPEN;
+    return step == TCP_OPEN || step == TLS_OPEN;
 }
 
 static int is_socket_close(void)
 {
-    return step == TCP_CLOSE || step == TLS_CLOSE || step == TLS_IP_CLOSE;
+    return step == TCP_CLOSE || step == TLS_CLOSE;
 }
 
 static int is_async_query(void)
@@ -584,14 +603,6 @@ static int tls_config_matches(const char *p)
 
 static void close_after_open_failure(const char *reason);
 
-static void drain_ip_uart(void)
-{
-    if (!ip_drain) {
-        ip_drain = 1;
-        ip_drain_start = ip_last_rx = timer_get_ms();
-    }
-}
-
 static void prepare_http_send(void)
 {
     static const char hex[] = "0123456789ABCDEF";
@@ -620,16 +631,11 @@ static const char *complete_async_result(void)
     }
     if (async_result == ASYNC_FAILURE) {
         if (step == TLS_OPEN && tls_open_code == 559) {
-            printf("[4G] TLS 559 diagnostic BEGIN domain=ws.joyinside.com ip=%s:443 id=1\n", dns_ws_ipv4);
-            strcpy(diag_ip_result, "not_attempted");
-            snprintf(tls_ip_open_command, sizeof(tls_ip_open_command),
-                     "AT+MIPOPEN=1,\"TCP\",\"%s\",443,60,0", dns_ws_ipv4);
-            step = TLS_559_STATE;
-            waiting = attempts = got_payload = async_command_ok = async_result = tcp_disconnected = 0;
+            puts("[4G] Native HTTPS BEGIN socket=559 host=ws.joyinside.com context=1\n");
+            native_started = 1;
+            set_native_step(TLS_559_STATE);
+            async_command_ok = async_result = tcp_disconnected = 0;
             return NULL;
-        }
-        if (step == TLS_IP_OPEN) {
-            snprintf(diag_ip_result, sizeof(diag_ip_result), "%d", tls_open_code);
         }
         if (step == DNS_QUERY || step == DNS_WS_QUERY) {
             return "dns_no_address";
@@ -656,11 +662,6 @@ static const char *complete_async_result(void)
         puts("[4G] HTTPS HEAD BEGIN ws.joyinside.com:443 path=/ id=1\n");
         http_started = 1;
         prepare_http_send();
-    } else if (step == TLS_IP_OPEN) {
-        strcpy(diag_ip_result, "0");
-        diag_close = "unconfirmed";
-    } else if (step == TLS_IP_CLOSE) {
-        diag_close = "closed";
     }
     if (is_socket_close() && open_failure) {
         printf("[4G] %s cleanup closed id=%d\n",
@@ -680,16 +681,6 @@ static const char *complete_async_result(void)
     step++;
     attempts = async_command_ok = async_result = tcp_disconnected = 0;
     return NULL;
-}
-
-static const char *collect_async_result(void)
-{
-    if (step == TLS_IP_OPEN && async_command_ok && async_result) {
-        // Drain overlapping results before accepting the second OPEN on the same id.
-        drain_ip_uart();
-        return NULL;
-    }
-    return complete_async_result();
 }
 
 static const char *accept_dns_result(const char *p)
@@ -774,7 +765,7 @@ static const char *accept_tcp_result(const char *p)
     }
     printf("[4G] %s %s id=%d result=%s\n", id ? "tls" : "tcp",
            is_socket_open() ? "open" : "close", id, result);
-    if (step == TLS_OPEN || step == TLS_IP_OPEN) {
+    if (step == TLS_OPEN) {
         int code = data_length(result, 65535);
         if (code < 0) {
             return "tcp_invalid_result";
@@ -785,7 +776,7 @@ static const char *accept_tcp_result(const char *p)
         tls_open_code = code;
     }
     async_result = status;
-    return collect_async_result();
+    return complete_async_result();
 }
 
 // Keep the first handshake milestone and wait for a terminal OK for each
@@ -844,7 +835,7 @@ static const char *complete_command(void)
         printf("[4G] RX OK cmd=%s\n", commands[step]);
         waiting = 0;
         async_command_ok = 1;
-        return collect_async_result();
+        return complete_async_result();
     }
     if (step != SYNC && !got_payload &&
         step != CONTEXT_QUERY && step != ACTIVE_QUERY && step != ADDRESS_QUERY) {
@@ -887,10 +878,6 @@ static const char *complete_command(void)
     if (step == REVISION) {
         puts("[4G] PASS AT model revision\n");
     }
-    if (step == TLS_559_STATE) {
-        // A partial URC after MIPSTATE's OK still belongs to the domain transaction.
-        drain_ip_uart();
-    }
     step++;
     attempts = 0;
     return NULL;
@@ -917,12 +904,7 @@ static void close_after_open_failure(const char *reason)
     failed_open_step = step;
     printf("[4G] %s open uncertain reason=%s, attempting close id=%d\n",
            current_socket_id() ? "TLS" : "TCP", reason, current_socket_id());
-    if (step == TLS_IP_OPEN) {
-        diag_close = "unconfirmed";
-        step = TLS_IP_CLOSE;
-    } else {
-        step = step == TCP_OPEN ? TCP_CLOSE : TLS_CLOSE;
-    }
+    step = step == TCP_OPEN ? TCP_CLOSE : TLS_CLOSE;
     waiting = attempts = async_command_ok = async_result = 0;
 }
 
@@ -1079,6 +1061,112 @@ static void accept_http_control(void)
     }
 }
 
+// Cached mode reports the final HEAD response as metadata without sending header text to UART.
+static const char *accept_native_event(const char *p)
+{
+    char kind[12];
+    if (!read_quoted_field(&p, kind, sizeof(kind)) || *p++ != ',') {
+        return "native_invalid_event";
+    }
+    int id = read_field(&p);
+    if (id < 0 || id > 3) {
+        return "native_invalid_event";
+    }
+    if (id != native_id) {
+        return NULL;
+    }
+    if (*p++ != ',') {
+        return "native_invalid_event";
+    }
+    if (!strcmp(kind, "err")) {
+        int err = data_length(p, 255);
+        if (err < 1 || native_status || (native_err && native_err != err)) {
+            return "native_invalid_event";
+        }
+        native_err = err;
+    } else if (!strcmp(kind, "recv")) {
+        int status = read_bounded_field(&p, 599);
+        if (status < 200 || *p++ != ',') {
+            return "native_invalid_response";
+        }
+        int bytes = read_bounded_field(&p, 8192);
+        if (bytes <= 0 || *p++ != ',' || data_length(p, 8192) != 0 ||
+            native_err || (native_status && native_status != status)) {
+            return "native_invalid_response";
+        }
+        native_status = status;
+        printf("[4G] Native HTTPS received status=%d header_bytes=%d\n", status, bytes);
+    } else {
+        return "native_unexpected_event";
+    }
+    return NULL;
+}
+
+static const char *accept_native_line(void)
+{
+    if (step == NATIVE_DELETE && native_request_ok && (native_status || native_err) &&
+        !strncmp(line, "+MHTTPURC:", 10)) {
+        // A second, contradictory completion can follow the first in a later RX chunk.
+        const char *err = accept_native_event(line + 10);
+        if (err) {
+            native_result = "inconclusive";
+            printf("[4G] Native HTTPS conflicting completion reason=%s\n", err);
+        }
+        return NULL;  // Still drain the DELETE command's own reply.
+    }
+    if (!attempts) {
+        return NULL;
+    }
+    if (step == NATIVE_REQUEST && !strncmp(line, "+MHTTPURC:", 10)) {
+        return accept_native_event(line + 10);
+    }
+    if (!strcmp(line, "ERROR") || !strncmp(line, "+CME ERROR", 10)) {
+        printf("[4G] Native HTTPS RX %s\n", line);
+        if (step == NATIVE_CREATE && native_id < 0) {
+            native_cleanup = "not_created";
+        }
+        return "native_modem_error";
+    }
+    if (step == NATIVE_CREATE && !strncmp(line, "+MHTTPCREATE:", 13)) {
+        int id = data_length(line + 13, 3);
+        if (id < 0 || (got_payload && native_id != id)) {
+            return "native_create_invalid";
+        }
+        native_id = id;
+        got_payload = 1;
+    } else if (step == NATIVE_VERIFY && !strncmp(line, "+MHTTPCFG:", 10)) {
+        const char *p = line + 10;
+        char key[8];
+        if (!read_quoted_field(&p, key, sizeof(key)) || *p++ != ',' ||
+            strcmp(key, "ssl") || read_field(&p) != native_id || *p++ != ',' ||
+            read_field(&p) != 1 || *p++ != ',' || data_length(p, 5) != 1) {
+            return "native_ssl_mismatch";
+        }
+        got_payload = 1;
+    } else if (!strcmp(line, "OK")) {
+        waiting = 0;
+        if ((step == NATIVE_CREATE || step == NATIVE_VERIFY) && !got_payload) {
+            return "native_missing_result";
+        }
+        if (step == NATIVE_REQUEST) {
+            native_request_ok = 1;
+            return NULL;
+        }
+        if (step == NATIVE_CREATE) {
+            native_owned = 1;
+        } else if (step == NATIVE_VERIFY) {
+            printf("[4G] Native HTTPS TLS verified client=%d context=1\n", native_id);
+        } else if (step == NATIVE_DELETE) {
+            native_owned = 0;
+            if (!native_cleanup_uncertain) {
+                native_cleanup = "deleted";
+            }
+        }
+        set_native_step(step + 1);
+    }
+    return NULL;
+}
+
 static const char *accept_line(void)
 {
     if (!strcmp(line, commands[step])) {
@@ -1086,6 +1174,9 @@ static const char *accept_line(void)
     }
     if (step >= TLS_SET && !strcmp(line, "+MATREADY")) {
         return "modem_restarted";
+    }
+    if (step >= NATIVE_CREATE) {
+        return accept_native_line();
     }
     if ((is_socket_open() || is_socket_close() || step == HTTPS_HEAD) &&
         !strncmp(line, "+MIPURC:", 8)) {
@@ -1142,12 +1233,7 @@ static const char *accept_line(void)
             return accept_dns_result(skip_spaces(line + 9));
         }
         if (is_socket_open() && !strncmp(line, "+MIPOPEN:", 9)) {
-            const char *err = accept_tcp_result(skip_spaces(line + 9));
-            if (err && step == TLS_IP_OPEN && !strcmp(err, "tcp_invalid_result")) {
-                async_result = ASYNC_CONFLICT;
-                return collect_async_result();
-            }
-            return err;
+            return accept_tcp_result(skip_spaces(line + 9));
         }
         if (is_socket_close() && !strncmp(line, "+MIPCLOSE:", 10)) {
             return accept_tcp_result(skip_spaces(line + 10));
@@ -1171,7 +1257,6 @@ static const char *accept_line(void)
             return NULL;
         }
         if (is_socket_open() && (async_result == ASYNC_SUCCESS || async_result == ASYNC_CONFLICT)) {
-            ip_drain = 0;
             close_after_open_failure("modem_error");
             return NULL;
         }
@@ -1270,12 +1355,22 @@ static void modem_tick(void *priv)
     int n = uart_recv_bytes(UART_NUM_1, modem_rx_chunk, sizeof(modem_rx_chunk));
     if (n < 0 || rx_overflow) {
         const char *reason = n < 0 ? "rx_error" : "rx_overflow";
-        if (step != HTTPS_HEAD) {
+        if (step == HTTPS_HEAD) {
+            fail_http(reason);
+        } else if (native_owned) {
+            native_cleanup_uncertain = 1;
+            if (step == NATIVE_DELETE && attempts) {
+                finish_probe(reason);
+                return;
+            }
+            if (step < NATIVE_TERM || (step == NATIVE_TERM && attempts)) {
+                finish_probe(reason);
+            }
+        } else {
             finish_probe(reason);
             return;
         }
-        // RX framing is lost. Attempt a single close on the independent TX path.
-        fail_http(reason);
+        // RX framing is lost. Use the independent TX path for best-effort cleanup.
         n = 0;
         rx_overflow = rtcp_active = used = drop_line = 0;
     }
@@ -1347,13 +1442,11 @@ static void modem_tick(void *priv)
                     return;
                 }
             }
-            if (drop_line && step == TLS_IP_OPEN && attempts) {
-                async_result = ASYNC_CONFLICT;
-                if (async_command_ok) {
-                    drain_ip_uart();
-                }
-            } else if (drop_line && step == HTTPS_HEAD) {
+            if (drop_line && step == HTTPS_HEAD) {
                 fail_http("http_invalid_modem_line");
+            } else if (drop_line && step == NATIVE_REQUEST && attempts) {
+                finish_probe("native_invalid_modem_line");
+                return;
             } else if (drop_line && waiting && step >= CLOCK_QUERY && step < DONE) {
                 finish_probe("diagnostic_line_invalid_or_too_long");
                 return;
@@ -1365,31 +1458,16 @@ static void modem_tick(void *priv)
             line[used++] = c == '\t' ? ' ' : c;
         }
     }
-    if (ip_drain) {
-        // Parsing this RX chunk may have started the drain after the tick's first clock read.
-        now = timer_get_ms();
-        if (n > 0) {
-            ip_last_rx = now;
-        }
-        if (used || drop_line || now - ip_last_rx < IP_UART_QUIET_MS) {
-            if (now - ip_drain_start >= IP_UART_DRAIN_LIMIT_MS) {
-                ip_drain = 0;
-                if (!attempts) {
-                    finish_probe("tls_ip_rx_busy");
-                } else {
-                    used = drop_line = 0;
-                    close_after_open_failure("tls_ip_rx_busy");
-                }
+    if (step == NATIVE_REQUEST && attempts) {
+        if (native_request_ok && (native_status || native_err)) {
+            native_result = native_err ? "module_error" : "http";
+            set_native_step(NATIVE_DELETE);
+        } else {
+            u32 timeout = native_request_ok ? NATIVE_REQUEST_TIMEOUT_MS : 3000u;
+            if (now - last_send >= timeout) {
+                finish_probe("native_request_timeout");
             }
             return;
-        }
-        ip_drain = 0;
-        if (attempts) {
-            const char *err = complete_async_result();
-            if (err) {
-                finish_probe(err);
-                return;
-            }
         }
     }
     if (http_close_error) {
@@ -1462,11 +1540,6 @@ static void modem_tick(void *priv)
         return;
     }
     if (waiting && (step != SYNC || attempts >= 30)) {
-        if (step == TLS_IP_OPEN && (async_result == ASYNC_SUCCESS || async_result == ASYNC_CONFLICT)) {
-            // The IP socket may be open even if its command OK never arrives.
-            close_after_open_failure("tls_ip_missing_ok");
-            return;
-        }
         if (is_socket_open()) {
             printf("[4G] %s open command timed out; connection state unknown\n",
                    current_socket_id() ? "TLS" : "TCP");
@@ -1498,8 +1571,8 @@ static void modem_tick(void *priv)
     }
     memcpy(modem_tx, commands[step], len);
     modem_tx[len++] = '\r';
-    if (step == TLS_IP_OPEN) {
-        strcpy(diag_ip_result, "inconclusive");
+    if (step == NATIVE_CREATE) {
+        native_cleanup = "unconfirmed";
     }
     if (uart_send_bytes(UART_NUM_1, modem_tx, len) != len) {
         if (step == HTTPS_HEAD) {
