@@ -1366,6 +1366,8 @@ static void modem_tick(void *priv)
         }
     }
     if (ip_drain) {
+        // Parsing this RX chunk may have started the drain after the tick's first clock read.
+        now = timer_get_ms();
         if (n > 0) {
             ip_last_rx = now;
         }
