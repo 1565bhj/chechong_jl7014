@@ -12,8 +12,8 @@ enum {
     ATTACH_QUERY, CONTEXT_QUERY, ACTIVE_QUERY, ADDRESS_QUERY, DNS_QUERY,
     DNS_WS_QUERY, TCP_OPEN, TCP_CLOSE, CLOCK_QUERY, TIMEZONE_QUERY, SSL_CAPABILITIES,
     SSL_AUTH, SSL_CERT, SSL_VERSION, SSL_IGNORESTAMP, SSL_IGNOREVERIFY, SSL_SNI,
-    SSL_SOCKET, SSL_CERT_LIST, CA_WRITE, CA_READ, TLS_SET, TLS_VERIFY, TLS_OPEN, TLS_CLOSE,
-    TLS_IP_OPEN, TLS_IP_CLOSE, DONE
+    SSL_SOCKET, SSL_CERT_LIST, CA_WRITE, CA_READ, TLS_SET, TLS_VERIFY, TLS_OPEN, HTTPS_HEAD,
+    TLS_CLOSE, DONE
 };
 // Windows ROOT GlobalSign Root CA - R3. DER SHA-256:
 // cbb522d7b7f127ad6a0113865bdf1cd4102e7d0759af635a7cf4720dc963c53b
@@ -53,12 +53,15 @@ static const struct {
     { "session", "0" },       // Full handshake on each test
     { "cert", "\"" ROOT_CA_NAME "\"" },
     { "ssl", "1,1" },         // MIPCFG socket enable, SSL context
+    { "encoding", "1,1" },    // Inline HEX send and HEX receive URCs
+    { "autofree", "0" },      // A peer disconnect releases this socket
 };
 static char tls_config_command[96];
 static unsigned tls_setting;
 static char ca_write_command[64];
 static char tcp_open_command[96];
-static char tls_ip_open_command[64];
+static const char http_request[] = "HEAD / HTTP/1.1\r\nHost: ws.joyinside.com\r\nConnection: close\r\n\r\n";
+static char http_send_command[32 + 2 * sizeof(http_request)];
 static const char *const commands[] = {
     "AT", "AT+CGMM", "AT+CGMR", "AT+CPIN?", "AT+CEREG?", "AT+CSQ",
     "AT+CGATT?", "AT+CGDCONT?", "AT+CGACT?", "AT+CGPADDR",
@@ -81,18 +84,17 @@ static const char *const commands[] = {
     "AT+MSSLCERTRD=\"" ROOT_CA_NAME "\"",
     tls_config_command, tls_config_command,
     "AT+MIPOPEN=1,\"TCP\",\"ws.joyinside.com\",443,60,0",
-    "AT+MIPCLOSE=1",
-    tls_ip_open_command,
+    http_send_command,
     "AT+MIPCLOSE=1"
 };
 enum { SIM_TRIES = 10, SIM_INTERVAL_MS = 2000, REG_TRIES = 25, REG_INTERVAL_MS = 5000 };
 enum { DNS_TIMEOUT_MS = 130000, TCP_TIMEOUT_MS = 65000, TLS_OPEN_TIMEOUT_MS = 365000 };
 enum { SIM_UNAVAILABLE, SIM_READY, SIM_INITIALIZING };
-enum { ASYNC_PENDING, ASYNC_SUCCESS, ASYNC_FAILURE, DNS_NO_IPV4, TLS_CERT_ERROR, IP_RESULT_CONFLICT };
-enum { IP_QUIET_MS = 100, IP_DRAIN_LIMIT_MS = 3000 };
+enum { ASYNC_PENDING, ASYNC_SUCCESS, ASYNC_FAILURE, DNS_NO_IPV4 };
+enum { HTTP_TIMEOUT_MS = 30000, HTTP_HEADER_LIMIT = 8192, HTTP_CLOSE_GRACE_MS = 3000 };
 static u8 modem_rx_dma[2048] __attribute__((aligned(4)));
 static u8 modem_rx_chunk[256];
-static u8 modem_tx[96] __attribute__((aligned(4)));
+static u8 modem_tx[sizeof(http_send_command)] __attribute__((aligned(4)));
 static volatile u8 rx_overflow;
 static u32 rx_bytes;
 static u8 rx_prefix[48];
@@ -113,9 +115,16 @@ static char pdp_ip1[48], pdp_ip2[48];
 static char dns_domain[256], dns_ip[48], dns_ws_ipv4[16];
 static const char *open_failure;
 static u8 failed_open_step;
-static const char *ip_outcome = "inconclusive", *ip_close_status = "not_attempted";
-static u8 ip_wait_for_quiet;
-static u32 ip_wait_started, ip_last_rx;
+static const char *http_error, *http_close = "unconfirmed";
+static const char *http_close_error;
+static u32 http_close_error_at;
+static u8 http_started, http_send_count, http_send_ok, http_complete, http_peer_closed;
+static unsigned http_status, http_header_bytes, http_total, http_line_bytes;
+static char http_status_prefix[13];
+static u8 http_cr, http_colon;
+static u8 rtcp_active, rtcp_ours;
+static unsigned rtcp_hex_left;
+static u8 rtcp_high;
 static char line[256];
 static unsigned used;
 static u8 drop_line;
@@ -153,8 +162,13 @@ static void finish_probe(const char *reason)
         }
         printf("[4G] FAIL cmd=%s reason=%s\n", commands[step], reason);
     }
-    if (step >= TLS_IP_OPEN) {
-        printf("[4G] TLS IP literal END outcome=%s close=%s\n", ip_outcome, ip_close_status);
+    if (http_started) {
+        int passed = !reason && !http_error && http_complete && http_send_ok && http_send_count;
+        if (http_error) {
+            printf("[4G] HTTPS HEAD failure=%s\n", http_error);
+        }
+        printf("[4G] HTTPS HEAD END outcome=%s status=%u header_bytes=%u close=%s\n",
+               passed ? "pass" : "fail", http_status, http_header_bytes, http_close);
     }
 }
 
@@ -442,8 +456,8 @@ static int read_quoted_field(const char **cursor, char *value, unsigned capacity
     return 1;
 }
 
-// Certificate file sizes can exceed the 0..255 range used by numeric AT fields.
-static int certificate_length(const char *p)
+// Data and certificate lengths can exceed the 0..255 range used by numeric AT fields.
+static int data_length(const char *p, int limit)
 {
     p = skip_spaces(p);
     if (*p < '0' || *p > '9') {
@@ -452,7 +466,7 @@ static int certificate_length(const char *p)
     int length = 0;
     while (*p >= '0' && *p <= '9') {
         length = 10 * length + (*p++ - '0');
-        if (length > 8192) {
+        if (length > limit) {
             return -1;
         }
     }
@@ -470,7 +484,7 @@ static const char *accept_certificate_entry(void)
     if (!read_quoted_field(&p, name, sizeof(name)) || !*name || *p++ != ',') {
         return "ca_list_invalid";
     }
-    int length = certificate_length(p);
+    int length = data_length(p, 8192);
     if (length < 0) {
         return "ca_list_invalid";
     }
@@ -498,12 +512,12 @@ static const char *accept_certificate_entry(void)
 
 static int is_socket_open(void)
 {
-    return step == TCP_OPEN || step == TLS_OPEN || step == TLS_IP_OPEN;
+    return step == TCP_OPEN || step == TLS_OPEN;
 }
 
 static int is_socket_close(void)
 {
-    return step == TCP_CLOSE || step == TLS_CLOSE || step == TLS_IP_CLOSE;
+    return step == TCP_CLOSE || step == TLS_CLOSE;
 }
 
 static int is_async_query(void)
@@ -519,7 +533,8 @@ static int current_socket_id(void)
 static void prepare_tls_config_command(void)
 {
     const char *key = tls_settings[tls_setting].key;
-    const char *name = !strcmp(key, "ssl") ? "MIPCFG" : "MSSLCFG";
+    const char *name = !strcmp(key, "ssl") || !strcmp(key, "encoding") || !strcmp(key, "autofree")
+                       ? "MIPCFG" : "MSSLCFG";
     snprintf(tls_config_command, sizeof(tls_config_command), "AT+%s=\"%s\",1%s%s",
              name, key, step == TLS_SET ? "," : "",
              step == TLS_SET ? tls_settings[tls_setting].value : "");
@@ -544,7 +559,7 @@ static int tls_config_matches(const char *p)
                 return 0;
             }
         }
-    } else if (!strcmp(key, "ssl")) {
+    } else if (!strcmp(key, "ssl") || !strcmp(key, "encoding")) {
         if (read_field(&p) != 1 || *p++ != ',' || read_field(&p) != 1) {
             return 0;
         }
@@ -556,12 +571,17 @@ static int tls_config_matches(const char *p)
 
 static void close_after_open_failure(const char *reason);
 
-static void wait_for_ip_uart_quiet(void)
+static void prepare_http_send(void)
 {
-    if (!ip_wait_for_quiet) {
-        ip_wait_for_quiet = 1;
-        ip_wait_started = ip_last_rx = timer_get_ms();
+    static const char hex[] = "0123456789ABCDEF";
+    unsigned n = snprintf(http_send_command, sizeof(http_send_command), "AT+MIPSEND=1,%u,\"",
+                          (unsigned)sizeof(http_request) - 1);
+    for (unsigned i = 0; i < sizeof(http_request) - 1; i++) {
+        u8 c = http_request[i];
+        http_send_command[n++] = hex[c >> 4];
+        http_send_command[n++] = hex[c & 15];
     }
+    strcpy(http_send_command + n, "\"");
 }
 
 static const char *complete_async_result(void)
@@ -572,15 +592,6 @@ static const char *complete_async_result(void)
     if (async_result == DNS_NO_IPV4) {
         puts("[4G] PASS DNS ws.joyinside.com\n");
         return "dns_no_ipv4";
-    }
-    if (async_result == IP_RESULT_CONFLICT) {
-        close_after_open_failure("tls_ip_conflicting_results");
-        return NULL;
-    }
-    if (async_result == TLS_CERT_ERROR) {
-        ip_outcome = "certificate_error_752";
-        step = DONE;
-        return NULL;
     }
     if (async_result == ASYNC_FAILURE) {
         if (step == DNS_QUERY || step == DNS_WS_QUERY) {
@@ -605,10 +616,9 @@ static const char *complete_async_result(void)
         puts("[4G] PASS TCP ws.joyinside.com:443 id=0\n");
     } else if (step == TLS_OPEN) {
         puts("[4G] PASS TLS handshake ws.joyinside.com:443 id=1\n");
-    } else if (step == TLS_IP_OPEN) {
-        ip_outcome = "accepted";
-    } else if (step == TLS_IP_CLOSE) {
-        ip_close_status = "closed";
+        puts("[4G] HTTPS HEAD BEGIN ws.joyinside.com:443 path=/ id=1\n");
+        http_started = 1;
+        prepare_http_send();
     }
     if (is_socket_close() && open_failure) {
         printf("[4G] %s cleanup closed id=%d\n",
@@ -621,33 +631,11 @@ static const char *complete_async_result(void)
         puts("[4G] TLS diagnostic BEGIN read-only\n");
     } else if (step == TLS_CLOSE) {
         puts("[4G] PASS TLS close id=1\n");
-        snprintf(tls_ip_open_command, sizeof(tls_ip_open_command),
-                 "AT+MIPOPEN=1,\"TCP\",\"%s\",443,60,0", dns_ws_ipv4);
-        printf("[4G] TLS IP literal BEGIN target=%s:443 context=1 socket=1\n", dns_ws_ipv4);
-        // The next OPEN reuses id 1. Drain any queued URCs from the domain open/close.
-        wait_for_ip_uart_quiet();
+        http_close = "closed";
     }
     step++;
     attempts = async_command_ok = async_result = tcp_disconnected = 0;
     return NULL;
-}
-
-static const char *collect_socket_response(void)
-{
-    if (step == TLS_IP_OPEN && async_result && async_command_ok) {
-        // Keep reading this transaction before classifying or closing the socket.
-        wait_for_ip_uart_quiet();
-        return NULL;
-    }
-    return complete_async_result();
-}
-
-static void record_socket_result(u8 status)
-{
-    if (step == TLS_IP_OPEN && async_result && async_result != status) {
-        status = IP_RESULT_CONFLICT;
-    }
-    async_result = status;
 }
 
 static const char *accept_dns_result(const char *p)
@@ -722,9 +710,6 @@ static const char *accept_tcp_result(const char *p)
         }
         if (p != digits) {
             status = ASYNC_FAILURE;
-            if (step == TLS_IP_OPEN && p - digits == 3 && !memcmp(digits, "752", 3)) {
-                status = TLS_CERT_ERROR;
-            }
         }
         p = skip_spaces(p);
     } else if (is_socket_open()) {
@@ -735,8 +720,8 @@ static const char *accept_tcp_result(const char *p)
     }
     printf("[4G] %s %s id=%d result=%s\n", id ? "tls" : "tcp",
            is_socket_open() ? "open" : "close", id, result);
-    record_socket_result(status);
-    return collect_socket_response();
+    async_result = status;
+    return complete_async_result();
 }
 
 // Keep the first handshake milestone and wait for a terminal OK for each
@@ -795,7 +780,7 @@ static const char *complete_command(void)
         printf("[4G] RX OK cmd=%s\n", commands[step]);
         waiting = 0;
         async_command_ok = 1;
-        return collect_socket_response();
+        return complete_async_result();
     }
     if (step != SYNC && !got_payload &&
         step != CONTEXT_QUERY && step != ACTIVE_QUERY && step != ADDRESS_QUERY) {
@@ -864,8 +849,161 @@ static void close_after_open_failure(const char *reason)
     failed_open_step = step;
     printf("[4G] %s open uncertain reason=%s, attempting close id=%d\n",
            current_socket_id() ? "TLS" : "TCP", reason, current_socket_id());
-    step++;  // Each open step is followed by its matching close step.
+    step = step == TCP_OPEN ? TCP_CLOSE : TLS_CLOSE;
     waiting = attempts = async_command_ok = async_result = 0;
+}
+
+static void fail_http(const char *reason)
+{
+    if (!http_error) {
+        http_error = reason;
+    }
+}
+
+// Consume HTTP bytes independent of UART chunks and modem receive records. Keep only
+// the status prefix. Count through the empty CRLF line, including any interim heads.
+static void accept_http_byte(u8 c)
+{
+    if (http_error || http_complete) {
+        return;
+    }
+    if (++http_total > HTTP_HEADER_LIMIT) {
+        fail_http("http_header_too_large");
+        return;
+    }
+    http_header_bytes++;
+    if (http_cr) {
+        http_cr = 0;
+        if (c != '\n') {
+            fail_http("http_line_ending");
+        } else if (!http_status) {
+            const char *s = http_status_prefix;
+            if (http_line_bytes < 13 || memcmp(s, "HTTP/1.", 7) ||
+                (s[7] != '0' && s[7] != '1') || s[8] != ' ' ||
+                s[9] < '1' || s[9] > '5' || s[10] < '0' || s[10] > '9' ||
+                s[11] < '0' || s[11] > '9' || s[12] != ' ') {
+                fail_http("http_invalid_status");
+            } else {
+                http_status = (s[9] - '0') * 100 + (s[10] - '0') * 10 + s[11] - '0';
+            }
+        } else if (!http_line_bytes) {
+            if (http_status >= 200) {
+                http_complete = 1;
+            } else if (http_status == 101) {
+                fail_http("http_unexpected_upgrade");
+            } else {
+                http_status = http_header_bytes = 0;
+            }
+        } else if (!http_colon) {
+            fail_http("http_invalid_field");
+        }
+        http_line_bytes = http_colon = 0;
+    } else if (c == '\r') {
+        http_cr = 1;
+    } else if ((c < 32 && c != '\t') || c == 127) {
+        fail_http("http_invalid_character");
+    } else {
+        if (!http_status && http_line_bytes < sizeof(http_status_prefix)) {
+            http_status_prefix[http_line_bytes] = c;
+        } else if (http_status && !http_colon) {
+            if (c == ':' && http_line_bytes) {
+                http_colon = 1;
+            } else if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+                         (c >= '0' && c <= '9') || strchr("!#$%&'*+-.^_`|~", c))) {
+                fail_http("http_invalid_field");
+            }
+        }
+        http_line_bytes++;
+    }
+}
+
+// Once the third comma of an rtcp URC arrives, its data can exceed line[].
+// Consume exactly 2*n hex digits followed by a line ending before accepting it.
+static int begin_rtcp(void)
+{
+    line[used] = 0;
+    if (strncmp(line, "+MIPURC:", 8)) {
+        return 0;
+    }
+    const char *p = skip_spaces(line + 8);
+    if (strncmp(p, "\"rtcp\",", 7)) {
+        return 0;
+    }
+    p += 7;
+    int id = read_field(&p);
+    if (id < 0 || *p++ != ',') {
+        return 0;
+    }
+    int length = data_length(p, 65535);
+    rtcp_active = 1;
+    rtcp_ours = id == 1 && step == HTTPS_HEAD;
+    rtcp_hex_left = length < 0 ? 0 : 2 * (unsigned)length;
+    if (rtcp_ours && (!attempts || length < 0)) {
+        fail_http("http_receive_record");
+    }
+    used = 0;
+    return 1;
+}
+
+static void accept_rtcp_digit(u8 c)
+{
+    if (c == '\r' || c == '\n') {
+        if (rtcp_ours && rtcp_hex_left) {
+            fail_http("http_receive_length");
+        }
+        rtcp_active = 0;
+        return;
+    }
+    if (!rtcp_ours || http_error) {
+        return;
+    }
+    if (!rtcp_hex_left) {
+        fail_http("http_receive_length");
+        return;
+    }
+    unsigned digit;
+    if (c >= '0' && c <= '9') {
+        digit = c - '0';
+    } else if (c >= 'a' && c <= 'f') {
+        digit = c - 'a' + 10;
+    } else if (c >= 'A' && c <= 'F') {
+        digit = c - 'A' + 10;
+    } else {
+        fail_http("http_receive_hex");
+        return;
+    }
+    if (--rtcp_hex_left & 1) {
+        rtcp_high = digit << 4;
+    } else {
+        accept_http_byte(rtcp_high | digit);
+    }
+}
+
+static void accept_http_control(void)
+{
+    if (!strcmp(line, "OK") && attempts) {
+        http_send_ok = 1;
+    } else if (!strncmp(line, "+MIPSEND:", 9) && attempts) {
+        const char *p = line + 9;
+        int id = read_field(&p);
+        if (id < 0 || (id == 1 && (*p++ != ',' || data_length(p, 8192) != sizeof(http_request) - 1))) {
+            fail_http("http_send_length");
+        } else if (id == 1) {
+            http_send_count = 1;
+        }
+    } else if (!strcmp(line, "ERROR") || !strncmp(line, "+CME ERROR", 10)) {
+        fail_http("http_send_error");
+    } else if (!strncmp(line, "+MIPURC:", 8)) {
+        const char *p = skip_spaces(line + 8);
+        if (!strncmp(p, "\"drop\",", 7) || !strncmp(p, "\"rtcp\",", 7)) {
+            p += 7;
+            int id = read_field(&p);
+            if (id == 1 || id < 0) {
+                // A well-framed rtcp record was consumed by the streaming parser.
+                fail_http("http_receive_record");
+            }
+        }
+    }
 }
 
 static const char *accept_line(void)
@@ -876,19 +1014,44 @@ static const char *accept_line(void)
     if (step >= TLS_SET && !strcmp(line, "+MATREADY")) {
         return "modem_restarted";
     }
-    if ((is_socket_open() || is_socket_close()) &&
+    if ((is_socket_open() || is_socket_close() || step == HTTPS_HEAD) &&
         !strncmp(line, "+MIPURC:", 8)) {
         const char *p = skip_spaces(line + 8);
         if (!strncmp(p, "\"disconn\",", 10)) {
             p += 10;
             int id = read_field(&p);
             if (id == current_socket_id()) {
+                if (http_started) {
+                    int cause = *p++ == ',' ? read_field(&p) : -1;
+                    if (cause < 1 || cause > 3 || *p) {
+                        fail_http("http_invalid_disconnect");
+                    } else {
+                        printf("[4G] tls disconnected id=1 cause=%d\n", cause);
+                        http_peer_closed = 1;
+                        http_close = cause == 1 ? "peer_closed" : "disconnected";
+                        if (cause != 1) {
+                            fail_http("http_abnormal_disconnect");
+                        }
+                        if (step == TLS_CLOSE) {
+                            step = DONE;
+                        }
+                    }
+                    return NULL;
+                }
                 printf("[4G] %s disconnected id=%d details=%s\n", id ? "tls" : "tcp", id, p);
                 if (is_socket_open() && attempts) {
                     tcp_disconnected = 1;
                 }
             }
         }
+    }
+    if (step == HTTPS_HEAD) {
+        accept_http_control();
+        return NULL;
+    }
+    if (http_close_error) {
+        // With autofree=0, close may fail just before the peer-close URC reaches UART.
+        return NULL;
     }
     if (is_async_query() && attempts &&
         (waiting || async_command_ok)) {
@@ -897,21 +1060,14 @@ static const char *accept_line(void)
             return accept_dns_result(skip_spaces(line + 9));
         }
         if (is_socket_open() && !strncmp(line, "+MIPOPEN:", 9)) {
-            const char *err = accept_tcp_result(skip_spaces(line + 9));
-            if (step == TLS_IP_OPEN && err) {
-                printf("[4G] TLS IP literal invalid response %s\n", line);
-                record_socket_result(IP_RESULT_CONFLICT);
-                return collect_socket_response();
-            }
-            return err;
+            return accept_tcp_result(skip_spaces(line + 9));
         }
         if (is_socket_close() && !strncmp(line, "+MIPCLOSE:", 10)) {
             return accept_tcp_result(skip_spaces(line + 10));
         }
     }
     int modem_error = !strcmp(line, "ERROR") || !strncmp(line, "+CME ERROR", 10);
-    // Some modems report a terminal CME instead of a socket result, even after OK.
-    if (!waiting && !(step == TLS_IP_OPEN && async_command_ok && modem_error)) {
+    if (!waiting && !(is_async_query() && async_command_ok && modem_error)) {
         return NULL;
     }
     if (modem_error) {
@@ -927,14 +1083,6 @@ static const char *accept_line(void)
             step++;
             return NULL;
         }
-        if (step == TLS_IP_OPEN) {
-            int certificate_error = !strncmp(line, "+CME ERROR:", 11) &&
-                                    !strcmp(skip_spaces(line + 11), "752");
-            record_socket_result(certificate_error ? TLS_CERT_ERROR : ASYNC_FAILURE);
-            waiting = 0;
-            async_command_ok = 1; // A terminal CME/ERROR completes the AT command.
-            return collect_socket_response();
-        }
         if (is_socket_open() && async_result == ASYNC_SUCCESS) {
             close_after_open_failure("modem_error");
             return NULL;
@@ -949,7 +1097,7 @@ static const char *accept_line(void)
         return complete_command();
     }
     if (step == TLS_VERIFY) {
-        const char *prefix = !strcmp(tls_settings[tls_setting].key, "ssl") ? "+MIPCFG:" : "+MSSLCFG:";
+        const char *prefix = !strncmp(tls_config_command, "AT+MIPCFG", 9) ? "+MIPCFG:" : "+MSSLCFG:";
         unsigned length = strlen(prefix);
         if (!strncmp(line, prefix, length)) {
             printf("[4G] TLS config RX %s\n", line);
@@ -1010,8 +1158,15 @@ static void modem_tick(void *priv)
 {
     int n = uart_recv_bytes(UART_NUM_1, modem_rx_chunk, sizeof(modem_rx_chunk));
     if (n < 0 || rx_overflow) {
-        finish_probe(n < 0 ? "rx_error" : "rx_overflow");
-        return;
+        const char *reason = n < 0 ? "rx_error" : "rx_overflow";
+        if (step != HTTPS_HEAD) {
+            finish_probe(reason);
+            return;
+        }
+        // RX framing is lost. Attempt a single close on the independent TX path.
+        fail_http(reason);
+        n = 0;
+        rx_overflow = rtcp_active = used = drop_line = 0;
     }
     u32 now = timer_get_ms();
     // Count bytes delivered by UART1 before text framing, including binary and echo.
@@ -1024,6 +1179,13 @@ static void modem_tick(void *priv)
     }
     for (int i = 0; i < n; i++) {
         u8 c = modem_rx_chunk[i];
+        if (rtcp_active) {
+            accept_rtcp_digit(c);
+            continue;
+        }
+        if (http_started && c == ',' && !drop_line && used >= 15 && begin_rtcp()) {
+            continue;
+        }
         // MSSLCERTWR's prompt has no terminating newline.
         if (step == CA_WRITE && waiting && !ca_sent && !used && c == '>') {
             ca_prompt = 1;
@@ -1046,7 +1208,7 @@ static void modem_tick(void *priv)
             if (!ca_read_header && !drop_line && c == ',' && used >= 12 &&
                 !memcmp(line, "+MSSLCERTRD:", 12)) {
                 line[used] = 0;
-                if (certificate_length(line + 12) != sizeof(root_ca_pem) - 1) {
+                if (data_length(line + 12, 8192) != sizeof(root_ca_pem) - 1) {
                     finish_probe("ca_read_length");
                     return;
                 }
@@ -1063,17 +1225,19 @@ static void modem_tick(void *priv)
             if (used && !drop_line) {
                 line[used] = 0;
                 const char *err = accept_line();
+                if (err && http_started && step == TLS_CLOSE &&
+                    (!strcmp(err, "modem_error") || !strcmp(err, "tls_close_failed"))) {
+                    http_close_error = err;
+                    http_close_error_at = now;
+                    err = NULL;
+                }
                 if (err || step == DONE) {
                     finish_probe(err);
                     return;
                 }
             }
-            if (drop_line && step == TLS_IP_OPEN && attempts) {
-                puts("[4G] TLS IP literal invalid or overlong line\n");
-                record_socket_result(IP_RESULT_CONFLICT);
-                if (async_command_ok) {
-                    wait_for_ip_uart_quiet();
-                }
+            if (drop_line && step == HTTPS_HEAD) {
+                fail_http("http_invalid_modem_line");
             } else if (drop_line && waiting && step >= CLOCK_QUERY && step < DONE) {
                 finish_probe("diagnostic_line_invalid_or_too_long");
                 return;
@@ -1085,31 +1249,33 @@ static void modem_tick(void *priv)
             line[used++] = c == '\t' ? ' ' : c;
         }
     }
-    if (ip_wait_for_quiet) {
-        now = timer_get_ms();
-        if (n > 0) {
-            ip_last_rx = now;
+    if (http_close_error) {
+        if (now - http_close_error_at >= HTTP_CLOSE_GRACE_MS) {
+            finish_probe(http_close_error);
         }
-        if (used || drop_line || now - ip_last_rx < IP_QUIET_MS) {
-            if (now - ip_wait_started >= IP_DRAIN_LIMIT_MS) {
-                if (!attempts) {
-                    finish_probe("tls_ip_rx_busy");
-                } else {
-                    // The OPEN command ended, but the remaining stream is ambiguous.
-                    // Discard its partial line and attempt one CLOSE on the next tick.
-                    used = drop_line = ip_wait_for_quiet = 0;
-                    close_after_open_failure("tls_ip_rx_busy");
-                }
+        return;
+    }
+    if (step == HTTPS_HEAD) {
+        if (http_peer_closed && !http_complete) {
+            fail_http("http_peer_closed_incomplete");
+        }
+        int complete = http_complete && !rtcp_active && http_send_ok && http_send_count;
+        if (!complete && attempts && now - last_send >= HTTP_TIMEOUT_MS) {
+            fail_http(!http_send_count || !http_send_ok ? "http_send_timeout" : "http_receive_timeout");
+        }
+        if (http_error || complete) {
+            if (!http_error) {
+                printf("[4G] HTTPS HEAD response status=%u header_bytes=%u\n", http_status, http_header_bytes);
             }
-            return;
-        }
-        ip_wait_for_quiet = 0;
-        if (attempts) {
-            const char *err = complete_async_result();
-            if (err || step == DONE) {
-                finish_probe(err);
+            if (http_peer_closed) {
+                step = DONE;
+                finish_probe(NULL);
                 return;
             }
+            step = TLS_CLOSE;
+            waiting = attempts = async_command_ok = async_result = 0;
+        } else if (attempts) {
+            return;
         }
     }
     if (step == CA_WRITE && waiting && ca_prompt && !ca_sent) {
@@ -1170,7 +1336,11 @@ static void modem_tick(void *priv)
         }
     }
     if (uart_is_send_complete(UART_NUM_1) != 1) {
-        finish_probe("tx_error");
+        if (step == HTTPS_HEAD) {
+            fail_http("http_tx_busy");
+        } else {
+            finish_probe("tx_error");
+        }
         return;
     }
     unsigned len = strlen(commands[step]);
@@ -1180,15 +1350,20 @@ static void modem_tick(void *priv)
     }
     memcpy(modem_tx, commands[step], len);
     modem_tx[len++] = '\r';
-    if (step == TLS_IP_CLOSE) {
-        ip_close_status = "unconfirmed";
-    }
     if (uart_send_bytes(UART_NUM_1, modem_tx, len) != len) {
-        finish_probe("tx_error");
+        if (step == HTTPS_HEAD) {
+            fail_http("http_tx_error");
+        } else {
+            finish_probe("tx_error");
+        }
         return;
     }
     attempts++;
-    printf("[4G] TX %s try=%u\n", commands[step], (unsigned)attempts);
+    if (step == HTTPS_HEAD) {
+        printf("[4G] TX HTTPS HEAD id=1 bytes=%u\n", (unsigned)sizeof(http_request) - 1);
+    } else {
+        printf("[4G] TX %s try=%u\n", commands[step], (unsigned)attempts);
+    }
     waiting = 1;
     last_send = now;
 }
