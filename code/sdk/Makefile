@@ -711,6 +711,7 @@ c_SRC_FILES := \
 	apps/watch/board/br28/board_7014f5_demo/xianchong_asr_uart.c \
 	apps/watch/board/br28/board_7014f5_demo/xianchong_modem_probe.c \
 	apps/watch/board/br28/board_7014f5_demo/xianchong_mic_capture.c \
+	apps/watch/board/br28/board_7014f5_demo/xianchong_opus_play.c \
 	apps/watch/board/br28/board_7014f5_demo/xianchong_residual_echo.c \
 	apps/watch/board/br28/board_7012a7_demo/board_7012a7_demo.c \
 	apps/watch/board/br28/board_7012a7_demo/key_table/adkey_table.c \

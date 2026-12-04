@@ -10,6 +10,7 @@
 #include "tone_player.h"
 #include "xianchong_mic_capture.h"
 #include "xianchong_opus_encode.h"
+#include "xianchong_opus_play.h"
 #include "xianchong_residual_echo.h"
 #include "xianchong_rt_clock.h"
 #include "xianchong_rt_cpu_clock.h"
@@ -653,6 +654,9 @@ static void selftest_tick(void)
         printf("[AEC-TEST] END echo=%s near=%s blocks=%u\n", test.echo_result, near_result, test.blocks);
         selftest_done = 1;
         release_capture();
+        if (xianchong_opus_play_start()) {
+            puts("[OPUS-PLAY] ABORT reason=start\n");
+        }
         return;
     }
     memset(&test.window, 0, sizeof(test.window));
@@ -806,6 +810,10 @@ void xianchong_mic_capture_request(void)
     if (shutting_down || app_var.goto_poweroff_flag) {
         return;
     }
+    if (xianchong_opus_play_busy()) {
+        puts("[OPUS-PLAY] busy\n");
+        return;
+    }
     if (phase != IDLE) {
         if (phase == SELF_TEST) {
             puts("[AEC-TEST] busy\n");
@@ -887,6 +895,7 @@ void xianchong_mic_capture_request(void)
 void xianchong_mic_capture_shutdown(void)
 {
     shutting_down = 1;
+    xianchong_opus_play_stop();
     if (phase != IDLE) {
         abort_capture("shutdown");
     }
