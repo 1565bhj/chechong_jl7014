@@ -9,6 +9,7 @@
 #include "aec_user.h"
 #include "tone_player.h"
 #include "xianchong_mic_capture.h"
+#include "xianchong_opus_encode.h"
 #include "xianchong_residual_echo.h"
 #include "xianchong_rt_clock.h"
 #include "xianchong_rt_cpu_clock.h"
@@ -97,8 +98,9 @@ _Static_assert(sizeof(struct export_frame) == 4 && MIC_FRAMES % RT_BLOCK == 0 &&
                RT_BLOCK == XC_RESIDUAL_HOP * 2 && XC_RESIDUAL_DELAY % XC_RESIDUAL_HOP == 0,
                "real-time block and delay alignment");
 
-enum capture_phase { IDLE, SELF_TEST, WARMING, RECORDING, REPORTING, COMPARING_AGC, EXPORTING };
+enum capture_phase { IDLE, SELF_TEST, WARMING, RECORDING, REPORTING, COMPARING_AGC, EXPORTING, ENCODING_OPUS };
 static enum capture_phase phase;
+static u8 opus_capture_done;
 static u8 shutting_down, adc_open, aec_acquired, playback_active, cpu_clock_active;
 static u32 capture_id, started_at, offset, crc;
 static u32 cpu_clock_before_hz, cpu_clock_during_hz;
@@ -461,6 +463,9 @@ static void release_capture(void)
     }
     if (phase == WARMING || phase == RECORDING) {
         stop_recording();
+    } else if (phase == ENCODING_OPUS) {
+        xc_opus_encode_stop();
+        clock_remove_set(XIANCHONG_RT_CLK);
     } else if (phase == SELF_TEST && aec_acquired) {
         xianchong_aec_close();
         aec_acquired = 0;
@@ -507,6 +512,13 @@ static void report_tick(void)
            capture_id, (unsigned)AGC_FRAME, AGC_PEAK_TARGET_DBFS, AGC_NDT_SPEECH_THR_DBFS);
 }
 
+static void read_agc_samples(u32 pos, s16 *pcm, u16 count)
+{
+    for (unsigned i = 0; i < count; i++) {
+        pcm[i] = samples[pos + i].agc;
+    }
+}
+
 static void agc_tick(void)
 {
     // ADC and its worker have stopped. Reuse their scratch buffers and bound
@@ -529,6 +541,14 @@ static void agc_tick(void)
     printf("[AGC] END id=%u samples=%u changed=%u\n", capture_id, agc_offset, agc_changed);
     free(agc_state);
     agc_state = NULL;
+    if (!opus_capture_done) {
+        phase = ENCODING_OPUS;
+        clock_add_set(XIANCHONG_RT_CLK);
+        if (xc_opus_encode_start(capture_id, MIC_FRAMES, read_agc_samples)) {
+            release_capture();
+        }
+        return;
+    }
     offset = 0;
     crc = 0xffffffffu;
     phase = EXPORTING;
@@ -697,6 +717,14 @@ static void capture_tick(void *priv)
     }
     if (phase == COMPARING_AGC) {
         agc_tick();
+        return;
+    }
+    if (phase == ENCODING_OPUS) {
+        int result = xc_opus_encode_tick();
+        if (result != 0) {
+            opus_capture_done = result > 0;
+            release_capture();
+        }
         return;
     }
     if (phase == EXPORTING) {
