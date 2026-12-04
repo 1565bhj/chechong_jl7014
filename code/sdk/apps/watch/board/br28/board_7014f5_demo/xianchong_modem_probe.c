@@ -4,6 +4,14 @@
 #include "system/includes.h"
 #include "asm/power/p11.h"
 #include "../uart_v1.h"
+#ifndef XC_JOY_WS_PROVISIONED
+#define XC_JOY_WS_PROVISIONED 0
+#endif
+#if XC_JOY_WS_PROVISIONED
+#include "app_main.h"
+#include "xianchong_joy_lab_credentials.h"
+#include "xianchong_joy_ws.h"
+#endif
 
 // U3 main UART0 is on the 1.8 V side of Q1/Q8. JL UART0 and UART2
 // are already used by the log and the wake-word chip respectively.
@@ -68,7 +76,9 @@ static const char *const native_formats[] = {
     "AT+MHTTPREQUEST=%d,5,1,\"/\"", "AT+MHTTPTERM=%d", "AT+MHTTPDEL=%d"
 };
 static const char http_request[] = "HEAD / HTTP/1.1\r\nHost: ws.joyinside.com\r\nConnection: close\r\n\r\n";
-static char http_send_command[32 + 2 * sizeof(http_request)];
+/* The modem can echo an entire inline HEX command into line[256]. */
+enum { SOCKET_WRITE_MAX = 96 };
+static char http_send_command[32 + 2 * SOCKET_WRITE_MAX];
 static const char *const commands[] = {
     "AT", "AT+CGMM", "AT+CGMR", "AT+CPIN?", "AT+CEREG?", "AT+CSQ",
     "AT+CGATT?", "AT+CGDCONT?", "AT+CGACT?", "AT+CGPADDR",
@@ -91,7 +101,7 @@ static const char *const commands[] = {
     "AT+MSSLCERTRD=\"" ROOT_CA_NAME "\"",
     tls_config_command, tls_config_command,
     "AT+MIPOPEN=1,\"TCP\",\"ws.joyinside.com\",443,60,0",
-    http_send_command,
+    "socket_data",
     "AT+MIPCLOSE=1",
     "AT+MIPSTATE=1",
     "AT+MHTTPCREATE=\"https://ws.joyinside.com:443\"",
@@ -138,6 +148,17 @@ static u8 http_started, http_send_count, http_send_ok, http_complete, http_peer_
 static unsigned http_status, http_header_bytes, http_total, http_line_bytes;
 static char http_status_prefix[13];
 static u8 http_cr, http_colon;
+static unsigned socket_write_length;
+#if XC_JOY_WS_PROVISIONED
+enum { WS_QUEUE_BYTES = 4096, WS_EXCHANGE_TIMEOUT_MS = 45000 };
+struct ws_transport {
+    unsigned queued;
+    u32 started;
+    u8 sent_any;
+    u8 data[WS_QUEUE_BYTES];
+};
+static struct ws_transport *ws_tx;
+#endif
 static u8 rtcp_active, rtcp_ours;
 static unsigned rtcp_hex_left;
 static u8 rtcp_high;
@@ -164,7 +185,8 @@ static void set_native_step(u8 next)
 
 static void finish_probe(const char *reason)
 {
-    if (reason && native_owned && step < NATIVE_DELETE && strcmp(reason, "modem_restarted")) {
+    if (reason && native_owned && step < NATIVE_DELETE &&
+        strcmp(reason, "modem_restarted") && strcmp(reason, "poweroff")) {
         printf("[4G] Native HTTPS failure cmd=%s reason=%s\n", commands[step], reason);
         if (waiting && strcmp(reason, "native_modem_error")) {
             // A late OK for this command might later look like the cleanup reply.
@@ -198,17 +220,36 @@ static void finish_probe(const char *reason)
         printf("[4G] FAIL cmd=%s reason=%s\n", commands[step], reason);
     }
     if (http_started) {
+#if XC_JOY_WS_PROVISIONED
+        int passed = !reason && !http_error && http_complete && ws_tx && !ws_tx->queued;
+        printf("[WSS] END outcome=%s close=%s reason=%s\n", passed ? "pass" : "fail",
+               http_close, reason ? reason : http_error ? http_error : "none");
+        xc_ws_free();
+        if (ws_tx) {
+            memset(ws_tx, 0, sizeof(*ws_tx));
+            free(ws_tx);
+            ws_tx = NULL;
+        }
+        memset(http_send_command, 0, sizeof(http_send_command));
+        memset(modem_tx, 0, sizeof(modem_tx));
+#else
         int passed = !reason && !http_error && http_complete && http_send_ok && http_send_count;
         if (http_error) {
             printf("[4G] HTTPS HEAD failure=%s\n", http_error);
         }
         printf("[4G] HTTPS HEAD END outcome=%s status=%u header_bytes=%u close=%s\n",
                passed ? "pass" : "fail", http_status, http_header_bytes, http_close);
+#endif
     }
     if (native_started) {
         printf("[4G] Native HTTPS END socket=559 result=%s status=%d err=%d cleanup=%s\n",
                native_result, native_status, native_err, native_cleanup);
     }
+#if XC_JOY_WS_PROVISIONED
+    if (!http_started) {
+        printf("[WSS] END outcome=fail reason=%s\n", reason ? reason : "tls_socket_unavailable");
+    }
+#endif
 }
 
 // The UART has released PB4. Sample the pad at the end of each one-second hold.
@@ -603,18 +644,31 @@ static int tls_config_matches(const char *p)
 
 static void close_after_open_failure(const char *reason);
 
-static void prepare_http_send(void)
+static void prepare_socket_send(const u8 *data, unsigned bytes)
 {
     static const char hex[] = "0123456789ABCDEF";
-    unsigned n = snprintf(http_send_command, sizeof(http_send_command), "AT+MIPSEND=1,%u,\"",
-                          (unsigned)sizeof(http_request) - 1);
-    for (unsigned i = 0; i < sizeof(http_request) - 1; i++) {
-        u8 c = http_request[i];
+    unsigned n = snprintf(http_send_command, sizeof(http_send_command), "AT+MIPSEND=1,%u,\"", bytes);
+    for (unsigned i = 0; i < bytes; i++) {
+        u8 c = data[i];
         http_send_command[n++] = hex[c >> 4];
         http_send_command[n++] = hex[c & 15];
     }
     strcpy(http_send_command + n, "\"");
+    socket_write_length = bytes;
 }
+
+#if XC_JOY_WS_PROVISIONED
+/* The protocol can queue the next frame while the last MIPSEND is awaiting OK. */
+static int queue_ws_write(const unsigned char *data, unsigned len)
+{
+    if (!ws_tx || !len || len > sizeof(ws_tx->data) - ws_tx->queued) {
+        return -1;
+    }
+    memcpy(ws_tx->data + ws_tx->queued, data, len);
+    ws_tx->queued += len;
+    return 0;
+}
+#endif
 
 static const char *complete_async_result(void)
 {
@@ -659,9 +713,22 @@ static const char *complete_async_result(void)
         puts("[4G] PASS TCP ws.joyinside.com:443 id=0\n");
     } else if (step == TLS_OPEN) {
         puts("[4G] PASS TLS handshake ws.joyinside.com:443 id=1\n");
-        puts("[4G] HTTPS HEAD BEGIN ws.joyinside.com:443 path=/ id=1\n");
         http_started = 1;
-        prepare_http_send();
+#if XC_JOY_WS_PROVISIONED
+        puts("[WSS] BEGIN host=ws.joyinside.com socket=1\n");
+        ws_tx = zalloc(sizeof(*ws_tx));
+        if (!ws_tx) {
+            http_error = "out_of_memory";
+        } else {
+            ws_tx->started = timer_get_ms();
+            if (xc_ws_start(XC_JOY_BOT_ID, XC_JOY_ACCESS_TOKEN, queue_ws_write) < 0) {
+                http_error = xc_ws_error();
+            }
+        }
+#else
+        puts("[4G] HTTPS HEAD BEGIN ws.joyinside.com:443 path=/ id=1\n");
+        prepare_socket_send((const u8 *)http_request, sizeof(http_request) - 1);
+#endif
     }
     if (is_socket_close() && open_failure) {
         printf("[4G] %s cleanup closed id=%d\n",
@@ -993,7 +1060,12 @@ static int begin_rtcp(void)
     rtcp_active = 1;
     rtcp_ours = id == 1 && step == HTTPS_HEAD;
     rtcp_hex_left = length < 0 ? 0 : 2 * (unsigned)length;
-    if (rtcp_ours && (!attempts || length < 0)) {
+#if XC_JOY_WS_PROVISIONED
+    int sent = ws_tx && ws_tx->sent_any;
+#else
+    int sent = attempts;
+#endif
+    if (rtcp_ours && (!sent || length < 0)) {
         fail_http("http_receive_record");
     }
     used = 0;
@@ -1030,7 +1102,17 @@ static void accept_rtcp_digit(u8 c)
     if (--rtcp_hex_left & 1) {
         rtcp_high = digit << 4;
     } else {
-        accept_http_byte(rtcp_high | digit);
+        u8 byte = rtcp_high | digit;
+#if XC_JOY_WS_PROVISIONED
+        int rc = xc_ws_feed(&byte, 1);
+        if (rc < 0) {
+            fail_http(xc_ws_error());
+        } else if (rc == 1) {
+            http_complete = 1;
+        }
+#else
+        accept_http_byte(byte);
+#endif
     }
 }
 
@@ -1041,7 +1123,7 @@ static void accept_http_control(void)
     } else if (!strncmp(line, "+MIPSEND:", 9) && attempts) {
         const char *p = line + 9;
         int id = read_field(&p);
-        if (id < 0 || (id == 1 && (*p++ != ',' || data_length(p, 8192) != sizeof(http_request) - 1))) {
+        if (id < 0 || (id == 1 && (*p++ != ',' || data_length(p, 8192) != (int)socket_write_length))) {
             fail_http("http_send_length");
         } else if (id == 1) {
             http_send_count = 1;
@@ -1352,6 +1434,13 @@ static const char *accept_line(void)
 
 static void modem_tick(void *priv)
 {
+#if XC_JOY_WS_PROVISIONED
+    if (app_var.goto_poweroff_flag) {
+        /* Soft poweroff releases the modem rail. Stop scheduling further writes. */
+        finish_probe("poweroff");
+        return;
+    }
+#endif
     int n = uart_recv_bytes(UART_NUM_1, modem_rx_chunk, sizeof(modem_rx_chunk));
     if (n < 0 || rx_overflow) {
         const char *reason = n < 0 ? "rx_error" : "rx_overflow";
@@ -1477,6 +1566,27 @@ static void modem_tick(void *priv)
         return;
     }
     if (step == HTTPS_HEAD) {
+#if XC_JOY_WS_PROVISIONED
+        if (ws_tx && !http_error && attempts && http_send_ok && http_send_count) {
+            ws_tx->queued -= socket_write_length;
+            memmove(ws_tx->data, ws_tx->data + socket_write_length, ws_tx->queued);
+            memset(ws_tx->data + ws_tx->queued, 0, socket_write_length);
+            attempts = waiting = http_send_ok = http_send_count = 0;
+        }
+        int complete = ws_tx && http_complete && !rtcp_active && !ws_tx->queued;
+        if (ws_tx && !complete) {
+            /* For the final WS close the peer disconnect may precede either
+             * modem send acknowledgement. Wait for both before passing. */
+            int awaiting_final_ack = http_complete && attempts && ws_tx->queued == socket_write_length;
+            if (http_peer_closed && !awaiting_final_ack) {
+                fail_http("ws_disconnected");
+            } else if (attempts && now - last_send >= 5000u) {
+                fail_http("ws_send_timeout");
+            } else if (now - ws_tx->started >= WS_EXCHANGE_TIMEOUT_MS) {
+                fail_http("ws_exchange_timeout");
+            }
+        }
+#else
         if (http_peer_closed && !http_complete) {
             fail_http("http_peer_closed_incomplete");
         }
@@ -1484,10 +1594,13 @@ static void modem_tick(void *priv)
         if (!complete && attempts && now - last_send >= HTTP_TIMEOUT_MS) {
             fail_http(!http_send_count || !http_send_ok ? "http_send_timeout" : "http_receive_timeout");
         }
+#endif
         if (http_error || complete) {
+#if !XC_JOY_WS_PROVISIONED
             if (!http_error) {
                 printf("[4G] HTTPS HEAD response status=%u header_bytes=%u\n", http_status, http_header_bytes);
             }
+#endif
             if (http_peer_closed) {
                 step = DONE;
                 finish_probe(NULL);
@@ -1498,6 +1611,14 @@ static void modem_tick(void *priv)
         } else if (attempts) {
             return;
         }
+#if XC_JOY_WS_PROVISIONED
+        if (step == HTTPS_HEAD) {
+            if (!ws_tx->queued) {
+                return;
+            }
+            prepare_socket_send(ws_tx->data, MIN(ws_tx->queued, SOCKET_WRITE_MAX));
+        }
+#endif
     }
     if (step == CA_WRITE && waiting && ca_prompt && !ca_sent) {
         unsigned len = sizeof(root_ca_pem) - 1;
@@ -1564,12 +1685,13 @@ static void modem_tick(void *priv)
         }
         return;
     }
-    unsigned len = strlen(commands[step]);
+    const char *command = step == HTTPS_HEAD ? http_send_command : commands[step];
+    unsigned len = strlen(command);
     if (len + 1 > sizeof(modem_tx)) {
         finish_probe("tx_too_long");
         return;
     }
-    memcpy(modem_tx, commands[step], len);
+    memcpy(modem_tx, command, len);
     modem_tx[len++] = '\r';
     if (step == NATIVE_CREATE) {
         native_cleanup = "unconfirmed";
@@ -1584,7 +1706,11 @@ static void modem_tick(void *priv)
     }
     attempts++;
     if (step == HTTPS_HEAD) {
+#if XC_JOY_WS_PROVISIONED
+        ws_tx->sent_any = 1;
+#else
         printf("[4G] TX HTTPS HEAD id=1 bytes=%u\n", (unsigned)sizeof(http_request) - 1);
+#endif
     } else {
         printf("[4G] TX %s try=%u\n", commands[step], (unsigned)attempts);
     }
