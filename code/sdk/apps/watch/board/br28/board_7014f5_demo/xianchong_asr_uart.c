@@ -2,6 +2,7 @@
 
 #ifdef CONFIG_BOARD_XIANCHONG
 #include "system/includes.h"
+#include "xianchong_joy_config.h"
 #include "xianchong_mic_capture.h"
 #include "../uart_v1.h"
 
@@ -26,7 +27,11 @@ static void asr_wake_word_match(const u8 *bytes, u32 count)
         if (asr_wake_match_len == sizeof(wake_frame)) {
             puts("[ASR] wake word detected: \xE4\xBD\xA0\xE5\xA5\xBD\xE8\x8A\xAF\xE5\xAE\x9D\n");
             asr_wake_match_len = 0;
+#if XC_JOY_DEVICE_AUTH
+            puts("[ASR] fixed question mode: wake logged only\n");
+#else
             xianchong_mic_capture_request();
+#endif
         }
     }
 }
