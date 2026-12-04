@@ -26,6 +26,14 @@
 #include "mbedtls_2_26_0/mbedtls/md.h"
 #include "authentication.h"
 
+/* The SDK newlib needs this hook when cJSON parses numeric fields (strtod). */
+#if TCFG_IFLYTEK_ENABLE || defined(CONFIG_BOARD_XIANCHONG)
+void *_calloc_r(struct _reent *r, size_t a, size_t b)
+{
+    return calloc(a, b);
+}
+#endif
+
 #if TCFG_IFLYTEK_ENABLE
 
 #define LOG_TAG_CONST       NET_IFLY
@@ -64,11 +72,6 @@ struct auth_info_t {
 
 extern int ntp_client_get_time(const char *host);
 extern size_t strftime_2(char *ptr, size_t maxsize, const char *format, const struct tm *timeptr);
-
-void *_calloc_r(struct _reent *r, size_t a, size_t b)
-{
-    return calloc(a, b);
-}
 
 static char dec2hex(short int c)
 {
