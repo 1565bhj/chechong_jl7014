@@ -10,8 +10,7 @@
 #include "tone_player.h"
 #include "xianchong_opus_play.h"
 
-/* opus_dec_lib.a's opus_decode_api.h ABI. Profile 1 reads a fixed 80-byte
- * SILK packet and returns one 20 ms block at 16 kHz. No container header. */
+/* BR28 SDK profile 1 expects an 80-byte SILK packet and outputs 16 kHz PCM. */
 struct __OPUSLIB_DEC_OPS {
     u32 (*need_buf)(void);
     u32 (*open)(u32 *work, int bitrate_index);
@@ -19,11 +18,44 @@ struct __OPUSLIB_DEC_OPS {
 };
 extern const struct __OPUSLIB_DEC_OPS *getopuslibdec_ops(void);
 
-enum { PACKET_BYTES = 80, FRAME_SAMPLES = 320, SAMPLE_RATE = 16000 };
-static const u8 phrase[][PACKET_BYTES] = {
-#include "xianchong_opus_phrase.inc"
+enum {
+    CLOUD_PACKET_BYTES = 48, SDK_PACKET_BYTES = 80, DECODER_GUARD_BYTES = 2,
+    FRAME_SAMPLES = 320, SAMPLE_RATE = 16000
+};
+static const u8 phrase[][CLOUD_PACKET_BYTES] = {
+#include "xianchong_joyinside_reply.inc"
 };
 #define PACKET_COUNT (sizeof(phrase) / sizeof(phrase[0]))
+
+/* RFC 6716 section 3.2.5. Keep the encoded SILK frame intact and express the
+ * extra bytes as Opus padding. Accept only this probe's 20 ms mono WB format. */
+static int pad_cloud_packet(const u8 *src, u8 *dst)
+{
+    unsigned header = 1, end = CLOUD_PACKET_BYTES;
+    if (src[0] == 0x4b) {
+        if ((src[1] & 0x3f) != 1) {
+            return -1;
+        }
+        header = 2;
+        if (src[1] & 0x40) {
+            header = 3;
+            if (src[2] >= end - header) {
+                return -1;
+            }
+            end -= src[2];
+        }
+    } else if (src[0] != 0x48) {
+        return -1;
+    }
+    unsigned frame_bytes = end - header;
+    dst[0] = 0x4b; /* SILK WB mono, 20 ms, code 3 */
+    dst[1] = 0x41; /* one frame with padding */
+    dst[2] = SDK_PACKET_BYTES - 3 - frame_bytes;
+    memcpy(dst + 3, src + header, frame_bytes);
+    /* The SDK's range decoder may also read two bytes past its packet. */
+    memset(dst + 3 + frame_bytes, 0, dst[2] + DECODER_GUARD_BYTES);
+    return 0;
+}
 
 struct opus_playback {
     const struct __OPUSLIB_DEC_OPS *ops;
@@ -32,8 +64,7 @@ struct opus_playback {
     u32 last_write_ms;
     u16 timer, index, offset, peak;
     u8 channel_open;
-    /* The SDK's range decoder allows two trailing bytes beyond its payload. */
-    char packet[PACKET_BYTES + 2];
+    u8 packet[SDK_PACKET_BYTES + DECODER_GUARD_BYTES];
     s16 pcm[FRAME_SAMPLES];
 };
 static struct opus_playback *playing;
@@ -77,8 +108,11 @@ static void play_tick(void *priv)
         }
     } else {
         if (p->offset == sizeof(p->pcm)) {
-            memcpy(p->packet, phrase[p->index], PACKET_BYTES);
-            if (p->ops->run(p->work, p->packet, p->pcm) != FRAME_SAMPLES) {
+            if (pad_cloud_packet(phrase[p->index], p->packet)) {
+                finish("packet_format");
+                return;
+            }
+            if (p->ops->run(p->work, (char *)p->packet, p->pcm) != FRAME_SAMPLES) {
                 finish("decode_error");
                 return;
             }
@@ -142,8 +176,8 @@ int xianchong_opus_play_start(void)
         finish("no_timer");
         return -1;
     }
-    printf("[OPUS-PLAY] BEGIN source=pc rate=16000 frame_ms=20 packet_bytes=80 packets=%u\n",
-           (unsigned)PACKET_COUNT);
+    printf("[OPUS-PLAY] BEGIN source=joyinside_capture rate=16000 frame_ms=20 packet_bytes=%u sdk_bytes=%u packets=%u\n",
+           (unsigned)CLOUD_PACKET_BYTES, (unsigned)SDK_PACKET_BYTES, (unsigned)PACKET_COUNT);
     return 0;
 }
 

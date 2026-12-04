@@ -1089,7 +1089,7 @@
 <Unit filename="apps/watch/board/br28/board_7014f5_demo/xianchong_opus_encode.h" />
 <Unit filename="apps/watch/board/br28/board_7014f5_demo/xianchong_opus_play.c"><Option compilerVer="CC"/></Unit>
 <Unit filename="apps/watch/board/br28/board_7014f5_demo/xianchong_opus_play.h" />
-<Unit filename="apps/watch/board/br28/board_7014f5_demo/xianchong_opus_phrase.inc" />
+<Unit filename="apps/watch/board/br28/board_7014f5_demo/xianchong_joyinside_reply.inc" />
 <Unit filename="apps/watch/board/br28/board_7014f5_demo/xianchong_residual_echo.c"><Option compilerVer="CC"/><Compiler><Add option="-O2"/></Compiler></Unit>
 <Unit filename="apps/watch/board/br28/board_7014f5_demo/xianchong_residual_echo.h" />
 <Unit filename="apps/watch/board/br28/board_7014f5_demo/xianchong_residual_calibration.h" />
