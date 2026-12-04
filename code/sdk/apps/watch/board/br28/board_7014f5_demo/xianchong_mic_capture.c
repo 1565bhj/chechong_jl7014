@@ -805,6 +805,11 @@ static void capture_tick(void *priv)
     }
 }
 
+int xianchong_mic_capture_busy(void)
+{
+    return phase != IDLE;
+}
+
 void xianchong_mic_capture_request(void)
 {
     if (shutting_down || app_var.goto_poweroff_flag) {
