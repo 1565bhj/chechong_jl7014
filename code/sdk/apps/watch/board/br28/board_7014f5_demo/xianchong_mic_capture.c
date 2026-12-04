@@ -768,7 +768,7 @@ static void capture_tick(void *priv)
             if (voice.state == VOICE_RECORDING) {
                 if (result > 0 && voice.count == VOICE_PACKETS) {
                     voice.state = VOICE_READY;
-                    printf("[JD-MIC] READY packets=%u bytes=%u frame_ms=%u\n",
+                    printf("[JD-MIC] ENCODED packets=%u bytes=%u frame_ms=%u\n",
                            voice.count, voice.count * VOICE_PACKET_BYTES, XC_VOICE_FRAME_MS);
                 }
             } else {
