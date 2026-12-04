@@ -6,15 +6,22 @@
 #include "mbedtls/sha1.h"
 #include "cJSON.h"
 #include "xianchong_joy_ws.h"
+#include "xianchong_joy_question.h"
+#include "xianchong_opus_play.h"
 
-enum { WAIT_HTTP, WAIT_DEFAULT, WAIT_UPDATE, COMPLETE };
-enum { MESSAGE_MAX = 4096, REQUEST_MAX = 3072, CONTROL_MAX = 125 };
+enum { WAIT_HTTP, WAIT_DEFAULT, WAIT_UPDATE, UPLOAD, WAIT_REPLY, COMPLETE };
+enum { MESSAGE_MAX = 4096, REQUEST_MAX = 3072, CONTROL_MAX = 125, PING_INTERVAL_MS = 30000 };
 struct joy_ws {
     int (*send)(const unsigned char *, unsigned);
     char request_id[37], expected_accept[29];
     unsigned char head[4], control[8 + CONTROL_MAX]; /* reserve outgoing framing for ping replies */
     unsigned head_used, frame_size, received, message_size;
-    unsigned char fin, opcode, fragmented, stage;
+    unsigned uploaded, last_tx_ms, reply_packets, reply_bytes;
+    unsigned char fin, opcode, message_opcode, stage;
+    unsigned char asr_final, tts_done, round_done;
+    char round_id[96];
+    /* Poll may run halfway through an incoming WebSocket message. */
+    unsigned char upload[8 + XC_JOY_QUESTION_PACKET_BYTES];
     char message[MESSAGE_MAX + 1];
 };
 static struct joy_ws *ws;
@@ -271,6 +278,46 @@ static int send_update(void)
     return send_frame(1, buf, n);
 }
 
+int xc_ws_poll(unsigned now_ms)
+{
+    if (!ws || failure) {
+        return -1;
+    }
+    int ping = ws->stage == WAIT_REPLY;
+    if ((!ping && ws->stage != UPLOAD) ||
+        (ws->uploaded && now_ms - ws->last_tx_ms < (ping ? PING_INTERVAL_MS : XC_JOY_QUESTION_FRAME_MS))) {
+        return 0;
+    }
+    if (ws->uploaded < XC_JOY_QUESTION_PACKETS) {
+        memcpy(ws->upload + 8, xc_joy_question[ws->uploaded], XC_JOY_QUESTION_PACKET_BYTES);
+        if (send_frame(2, ws->upload, XC_JOY_QUESTION_PACKET_BYTES)) {
+            return -1;
+        }
+        ++ws->uploaded;
+        ws->last_tx_ms = now_ms;
+        return 0;
+    }
+    char mid[37];
+    uuid_v4(mid);
+    const char *format = ping ? "{\"mid\":\"%s\",\"contentType\":\"PING\"}" :
+        "{\"mid\":\"%s\",\"contentType\":\"EVENT\",\"content\":{\"eventType\":\"CLIENT_AUDIO_FINISH\"}}";
+    int n = snprintf((char *)ws->upload + 8, sizeof(ws->upload) - 8, format, mid);
+    if (n <= 0 || (unsigned)n >= sizeof(ws->upload) - 8) {
+        return fail("event_size");
+    }
+    if (send_frame(1, ws->upload, n)) {
+        return -1;
+    }
+    ws->last_tx_ms = now_ms;
+    if (ping) {
+        return 0;
+    }
+    ws->stage = WAIT_REPLY;
+    printf("[JD-WS] TX CLIENT_AUDIO_FINISH packets=%u bytes=%u\n", ws->uploaded,
+           ws->uploaded * XC_JOY_QUESTION_PACKET_BYTES);
+    return 0;
+}
+
 #define FIELD cJSON_GetObjectItemCaseSensitive
 
 static int string_eq(const cJSON *field, const char *expected)
@@ -291,6 +338,86 @@ static int opus_direction(const cJSON *audio, const char *direction)
            cJSON_IsTrue(binary ? binary : FIELD(audio, "binary"));
 }
 
+static int round_message(const cJSON *type, const cJSON *content)
+{
+    const cJSON *round = FIELD(content, "roundId");
+    if (cJSON_IsString(round) && round->valuestring[0]) {
+        const char *id = round->valuestring;
+        if (strlen(id) >= sizeof(ws->round_id) || (ws->round_id[0] && strcmp(ws->round_id, id))) {
+            return fail("round_id");
+        }
+        if (!ws->round_id[0]) {
+            for (const char *p = id; *p; ++p) {
+                if ((unsigned char)*p < 33 || (unsigned char)*p > 126) {
+                    return fail("round_id");
+                }
+            }
+            strcpy(ws->round_id, id);
+            printf("[JD-WS] roundId=%s\n", id);
+        }
+    }
+    if (string_eq(type, "ASR") && string_eq(FIELD(content, "textType"), "IS_FINAL")) {
+        const cJSON *text = FIELD(content, "text");
+        if (!cJSON_IsString(text)) {
+            return fail("asr_empty");
+        }
+        char *s = text->valuestring;
+        /* Keep one serial line per event and accept the UTF-8 transcript verbatim. */
+        for (char *p = s; *p; ++p) {
+            if ((unsigned char)*p < 32 || *p == 127) {
+                *p = ' ';
+            }
+        }
+        while (*s == ' ') {
+            ++s;
+        }
+        if (!*s) {
+            return fail("asr_empty");
+        }
+        ws->asr_final = 1;
+        printf("[JD-WS] ASR final text=%s\n", s);
+    }
+    if (!string_eq(type, "EVENT")) {
+        return 0;
+    }
+    const cJSON *kind = FIELD(content, "eventType");
+    if (string_eq(kind, "EMPTY_CONTENT")) {
+        return fail("empty_content");
+    }
+    if (string_eq(kind, "USER_AUDIT_FAIL")) {
+        return fail("user_audit_fail");
+    }
+    if (string_eq(kind, "CALL_AGENT_INTERRUPTED")) {
+        return fail("round_interrupted");
+    }
+    int tts = string_eq(kind, "TTS_COMPLETE");
+    int complete = string_eq(kind, "COMPLETE");
+    if (!tts && !complete) {
+        return 0;
+    }
+    if (ws->stage != WAIT_REPLY) {
+        return fail("round_order");
+    }
+    ws->tts_done |= tts;
+    ws->round_done |= complete;
+    printf("[JD-WS] RX %s\n", kind->valuestring);
+    if (!ws->tts_done || !ws->round_done) {
+        return 0;
+    }
+    if (!ws->asr_final || !ws->reply_packets) {
+        return fail(ws->asr_final ? "reply_empty" : "asr_missing");
+    }
+    unsigned char close[10] = {0};
+    close[8] = 3;
+    close[9] = 232; /* 1000, normal closure */
+    if (send_frame(8, close, 2)) {
+        return -1;
+    }
+    ws->stage = COMPLETE;
+    printf("[JD-WS] ROUND received packets=%u bytes=%u\n", ws->reply_packets, ws->reply_bytes);
+    return 1;
+}
+
 static int event(const cJSON *root)
 {
     const cJSON *code = FIELD(root, "code");
@@ -300,21 +427,22 @@ static int event(const cJSON *root)
         }
         return fail("event_code");
     }
-    if (!string_eq(FIELD(root, "contentType"), "EVENT")) {
-        return 0;
-    }
+    const cJSON *type = FIELD(root, "contentType");
     const cJSON *content = FIELD(root, "content");
-    const cJSON *kind = FIELD(content, "eventType");
+    const cJSON *kind = string_eq(type, "EVENT") ? FIELD(content, "eventType") : NULL;
     if (string_eq(kind, "REPEAT_CLIENT_SESSION")) {
         return fail("repeat_session");
     }
     int defaults = string_eq(kind, "CFG_BOT_EVENT");
     int updated = string_eq(kind, "SERVER_VOICE_CHAT_UPDATED");
-    if (!defaults && !updated) {
+    if (!defaults && !updated && ws->stage < UPLOAD) {
         return 0;
     }
     if (!string_eq(FIELD(root, "requestId"), ws->request_id)) {
         return fail("request_id");
+    }
+    if (!defaults && !updated) {
+        return round_message(type, content);
     }
     const cJSON *data = FIELD(content, "eventData");
     if (!cJSON_IsObject(data) || (defaults && ws->stage != WAIT_DEFAULT) ||
@@ -335,15 +463,11 @@ static int event(const cJSON *root)
         !number_eq(FIELD(out, "frameSizeMs"), "20", 20) || !cJSON_IsTrue(FIELD(out, "enableOpusCbr"))) {
         return fail("opus_configuration");
     }
-    unsigned char close[10] = {0};
-    close[8] = 3;
-    close[9] = 232; /* 1000, normal closure */
-    if (send_frame(8, close, 2)) {
-        return -1;
-    }
-    ws->stage = COMPLETE;
+    ws->stage = UPLOAD;
     puts("[JD-WS] PASS SERVER_VOICE_CHAT_UPDATED code=200 input=opus/16000 output=opus/16000 frame_ms=20 cbr=true binary=true\n");
-    return 1;
+    printf("[JD-WS] TX question packets=%u frame_ms=%u\n",
+           (unsigned)XC_JOY_QUESTION_PACKETS, (unsigned)XC_JOY_QUESTION_FRAME_MS);
+    return 0;
 }
 
 /* Bound cJSON's recursive parse and delete depth on the application task stack. */
@@ -380,11 +504,24 @@ static int finish_frame(void)
 {
     switch (ws->opcode) {
     case 1:
+    case 2:
     case 0:
-        ws->fragmented = !ws->fin;
         if (ws->fin) {
-            int rc = parse_event();
+            int rc = 0;
+            if (ws->message_opcode == 2) {
+                if (ws->stage != WAIT_REPLY || ws->tts_done) {
+                    return fail("reply_order");
+                }
+                if (!ws->message_size || xc_reply_append((unsigned char *)ws->message, ws->message_size)) {
+                    return fail("reply_packet");
+                }
+                ++ws->reply_packets;
+                ws->reply_bytes += ws->message_size;
+            } else {
+                rc = parse_event();
+            }
             ws->message_size = 0;
+            ws->message_opcode = 0;
             return rc;
         }
         break;
@@ -425,10 +562,14 @@ static int frame_byte(unsigned char byte)
                 (ws->opcode == 8 && ws->frame_size == 1)) {
                 return fail("control_frame");
             }
-        } else if ((ws->opcode != 1 && ws->opcode != 0) ||
-                   (ws->opcode == 0) != ws->fragmented ||
-                   ws->frame_size > MESSAGE_MAX - ws->message_size) {
-            return fail("data_frame");
+        } else {
+            if (ws->opcode > 2 || (ws->opcode == 0) != (ws->message_opcode != 0) ||
+                ws->frame_size > MESSAGE_MAX - ws->message_size) {
+                return fail("data_frame");
+            }
+            if (ws->opcode != 0) {
+                ws->message_opcode = ws->opcode;
+            }
         }
         ws->received = 0;
         if (ws->frame_size) {
@@ -436,7 +577,7 @@ static int frame_byte(unsigned char byte)
         }
     } else {
         if (ws->opcode < 8) {
-            if (!byte) {
+            if (ws->message_opcode == 1 && !byte) {
                 return fail("json");
             }
             ws->message[ws->message_size++] = byte;
