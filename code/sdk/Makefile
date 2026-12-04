@@ -709,6 +709,7 @@ c_SRC_FILES := \
 	apps/watch/aec/br28/audio_aec_online.c \
 	apps/watch/app_main.c \
 	apps/watch/board/br28/board_7014f5_demo/xianchong_asr_uart.c \
+	apps/watch/board/br28/board_7014f5_demo/xianchong_joy_ws.c \
 	apps/watch/board/br28/board_7014f5_demo/xianchong_modem_probe.c \
 	apps/watch/board/br28/board_7014f5_demo/xianchong_mic_capture.c \
 	apps/watch/board/br28/board_7014f5_demo/xianchong_opus_play.c \
