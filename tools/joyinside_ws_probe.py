@@ -1,4 +1,4 @@
-"""验证京东语音 WebSocket 握手、默认配置和 PCM 配置回执。"""
+"""验证京东语音 WebSocket 握手、默认配置和双向 Opus 配置回执。"""
 
 import argparse
 import http.client
@@ -100,13 +100,18 @@ def run_probe(bot_id, token):
         print("WS HTTP 101")
         receive_event(ws, "CFG_BOT_EVENT", request_id)
         print("RX CFG_BOT_EVENT code=200")
-        pcm = {"codec": "pcm", "sampleRate": "16000"}
+        opus = {"codec": "opus", "sampleRate": "16000"}
+        audio_config = {
+            "binary": True,
+            "input": opus,
+            "output": {**opus, "frameSizeMs": "60"},
+        }
         update = {
             "mid": str(uuid.uuid4()),
             "contentType": "EVENT",
             "content": {
                 "eventType": "CLIENT_VOICE_CHAT_UPDATE",
-                "eventData": {"audio": {"binary": True, "input": pcm, "output": pcm}},
+                "eventData": {"audio": audio_config},
             },
         }
         ws.send(json.dumps(update))
@@ -117,11 +122,13 @@ def run_probe(bot_id, token):
             raise ProbeError("配置回执缺少 audio")
         for direction in ("input", "output"):
             fmt = audio.get(direction)
-            if not isinstance(fmt, dict) or fmt.get("codec") != "pcm" or str(fmt.get("sampleRate")) != "16000":
-                raise ProbeError(f"配置回执的 {direction} 未确认 PCM 16000 Hz")
+            if not isinstance(fmt, dict) or fmt.get("codec") != "opus" or str(fmt.get("sampleRate")) != "16000":
+                raise ProbeError(f"配置回执的 {direction} 未确认 Opus 16000 Hz")
             if fmt.get("binary", audio.get("binary")) is not True:
                 raise ProbeError(f"配置回执的 {direction} 未确认二进制传输")
-        print("PASS SERVER_VOICE_CHAT_UPDATED code=200 input=pcm/16000 output=pcm/16000 binary=true")
+        if str(audio["output"].get("frameSizeMs")) != "60":
+            raise ProbeError("配置回执未确认下行 Opus 帧长 60 ms")
+        print("PASS SERVER_VOICE_CHAT_UPDATED code=200 input=opus/16000 output=opus/16000 frameSizeMs=60 binary=true")
 
 
 def main():
