@@ -256,14 +256,6 @@ static void finish_probe(const char *reason)
         int passed = voice_phase && !reason && !http_error && http_complete && ws_tx && !ws_tx->queued;
         printf("[WSS] END outcome=%s close=%s reason=%s\n", passed ? "pass" : "fail",
                http_close, reason ? reason : http_error ? http_error : "none");
-        xc_ws_free();
-        if (ws_tx) {
-            memset(ws_tx, 0, sizeof(*ws_tx));
-            free(ws_tx);
-            ws_tx = NULL;
-        }
-        memset(http_send_command, 0, sizeof(http_send_command));
-        memset(modem_tx, 0, sizeof(modem_tx));
 #else
         int passed = !reason && !http_error && http_complete && http_send_ok && http_send_count;
         if (http_error) {
@@ -278,7 +270,16 @@ static void finish_probe(const char *reason)
                native_result, native_status, native_err, native_cleanup);
     }
 #if XC_JOY_DEVICE_AUTH
+    /* The queue also lives between the two TLS connections. */
+    xc_ws_free();
     xc_auth_free();
+    if (ws_tx) {
+        memset(ws_tx, 0, sizeof(*ws_tx));
+        free(ws_tx);
+        ws_tx = NULL;
+    }
+    memset(http_send_command, 0, sizeof(http_send_command));
+    memset(modem_tx, 0, sizeof(modem_tx));
     if (!http_started) {
         printf("[WSS] END outcome=fail reason=%s\n", reason ? reason : "tls_socket_unavailable");
     }
