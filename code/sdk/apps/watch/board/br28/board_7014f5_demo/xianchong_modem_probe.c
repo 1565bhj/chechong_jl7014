@@ -10,6 +10,7 @@
 #include "xianchong_joy_clock.h"
 #include "xianchong_joy_auth.h"
 #include "xianchong_joy_ws.h"
+#include "xianchong_opus_play.h"
 #endif
 
 // U3 main UART0 is on the 1.8 V side of Q1/Q8. JL UART0 and UART2
@@ -92,8 +93,8 @@ static const char *const native_formats[] = {
     "AT+MHTTPREQUEST=%d,5,1,\"/\"", "AT+MHTTPTERM=%d", "AT+MHTTPDEL=%d"
 };
 static const char http_request[] = "HEAD / HTTP/1.1\r\nHost: ws.joyinside.com\r\nConnection: close\r\n\r\n";
-/* The modem can echo an entire inline HEX command into line[256]. */
-enum { SOCKET_WRITE_MAX = 96 };
+/* One masked 240-byte question packet needs 248 bytes on the WebSocket. */
+enum { CONTROL_WRITE_MAX = 96, SOCKET_WRITE_MAX = XC_JOY_DEVICE_AUTH ? 256 : CONTROL_WRITE_MAX };
 static char http_send_command[32 + 2 * SOCKET_WRITE_MAX];
 static const char *const commands[] = {
     "AT", "AT+CGMM", "AT+CGMR", "AT+CPIN?", "AT+CEREG?", "AT+CSQ",
@@ -131,7 +132,7 @@ enum { ASYNC_PENDING, ASYNC_SUCCESS, ASYNC_FAILURE, DNS_NO_IPV4, ASYNC_CONFLICT 
 enum { NATIVE_REQUEST_TIMEOUT_MS = 100000 };
 enum { HTTP_TIMEOUT_MS = 30000, HTTP_HEADER_LIMIT = 8192, HTTP_CLOSE_GRACE_MS = 3000 };
 static u8 modem_rx_dma[2048] __attribute__((aligned(4)));
-static u8 modem_rx_chunk[256];
+static u8 modem_rx_chunk[XC_JOY_DEVICE_AUTH ? 512 : 256];
 static u8 modem_tx[sizeof(http_send_command)] __attribute__((aligned(4)));
 static volatile u8 rx_overflow;
 static u32 rx_bytes;
@@ -178,7 +179,8 @@ static struct ws_transport *ws_tx;
 static u8 rtcp_active, rtcp_ours;
 static unsigned rtcp_hex_left;
 static u8 rtcp_high;
-static char line[256];
+/* Allow a complete echoed inline hex command, including its AT prefix. */
+static char line[32 + 2 * SOCKET_WRITE_MAX > 256 ? 32 + 2 * SOCKET_WRITE_MAX : 256];
 static unsigned used;
 static u8 drop_line;
 static u8 pb4_intervals;
@@ -256,6 +258,9 @@ static void finish_probe(const char *reason)
         int passed = voice_phase && !reason && !http_error && http_complete && ws_tx && !ws_tx->queued;
         printf("[WSS] END outcome=%s close=%s reason=%s\n", passed ? "pass" : "fail",
                http_close, reason ? reason : http_error ? http_error : "none");
+        if (passed && xc_reply_play() < 0) {
+            puts("[JD-ROUND] playback_start_failed\n");
+        }
 #else
         int passed = !reason && !http_error && http_complete && http_send_ok && http_send_count;
         if (http_error) {
@@ -270,6 +275,7 @@ static void finish_probe(const char *reason)
                native_result, native_status, native_err, native_cleanup);
     }
 #if XC_JOY_DEVICE_AUTH
+    xc_reply_abort(); /* Drops unplayed packets. Playback owns a successful round. */
     /* The queue also lives between the two TLS connections. */
     xc_ws_free();
     xc_auth_free();
@@ -1720,6 +1726,10 @@ static void modem_tick(void *priv)
             memset(ws_tx->data + ws_tx->queued, 0, socket_write_length);
             attempts = waiting = http_send_ok = http_send_count = 0;
         }
+        if (voice_phase && ws_tx && !http_complete && !http_error && !http_peer_closed &&
+            !ws_tx->queued && xc_ws_poll(now) < 0) {
+            fail_http(xc_ws_error());
+        }
         int complete = ws_tx && http_complete && !rtcp_active && !ws_tx->queued;
         if (ws_tx && !complete) {
             /* For the final WS close the peer disconnect may precede either
@@ -1768,7 +1778,8 @@ static void modem_tick(void *priv)
             if (!ws_tx->queued) {
                 return;
             }
-            prepare_socket_send(ws_tx->data, MIN(ws_tx->queued, SOCKET_WRITE_MAX));
+            unsigned limit = voice_phase ? SOCKET_WRITE_MAX : CONTROL_WRITE_MAX;
+            prepare_socket_send(ws_tx->data, MIN(ws_tx->queued, limit));
         }
 #endif
     }
