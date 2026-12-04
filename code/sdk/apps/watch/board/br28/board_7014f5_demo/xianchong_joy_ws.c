@@ -12,7 +12,7 @@ enum { MESSAGE_MAX = 4096, REQUEST_MAX = 3072, CONTROL_MAX = 125 };
 struct joy_ws {
     int (*send)(const unsigned char *, unsigned);
     char request_id[37], expected_accept[29];
-    unsigned char head[4], control[CONTROL_MAX];
+    unsigned char head[4], control[8 + CONTROL_MAX]; /* reserve outgoing framing for ping replies */
     unsigned head_used, frame_size, received, message_size;
     unsigned char fin, opcode, fragmented, stage;
     char message[MESSAGE_MAX + 1];
@@ -80,9 +80,11 @@ static int challenge(char key[25])
 static int make_request(const char *bot, const char *token)
 {
     static const char hex[] = "0123456789ABCDEF";
-    char key[25], session[37], user[37];
     /* Use the tail of the heap buffer as scratch while building the request. */
     char *escaped_bot = ws->message + REQUEST_MAX;
+    char *key = escaped_bot + 3 * 128 + 1;
+    char *session = key + 25;
+    char *user = session + 37;
     unsigned n = 0;
     if (!bot || !bot[0] || strlen(bot) > 128 || !token || !token[0]) {
         return fail("credentials");
@@ -388,14 +390,11 @@ static int finish_frame(void)
         break;
     case 8:
         if (ws->frame_size >= 2) {
-            printf("[JD-WS] peer close code=%u\n", ws->control[0] * 256u + ws->control[1]);
+            printf("[JD-WS] peer close code=%u\n", ws->control[8] * 256u + ws->control[9]);
         }
         return fail("peer_close");
-    case 9: {
-        unsigned char pong[8 + CONTROL_MAX];
-        memcpy(pong + 8, ws->control, ws->frame_size);
-        return send_frame(10, pong, ws->frame_size);
-    }
+    case 9:
+        return send_frame(10, ws->control, ws->frame_size);
     }
     return 0;
 }
@@ -442,7 +441,7 @@ static int frame_byte(unsigned char byte)
             }
             ws->message[ws->message_size++] = byte;
         } else {
-            ws->control[ws->received] = byte;
+            ws->control[8 + ws->received] = byte;
         }
         if (++ws->received < ws->frame_size) {
             return 0;
