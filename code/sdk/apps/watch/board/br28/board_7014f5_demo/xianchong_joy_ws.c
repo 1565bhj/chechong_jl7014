@@ -41,6 +41,11 @@ const char *xc_ws_error(void)
     return failure ? failure : "none";
 }
 
+int xc_ws_question_finished(void)
+{
+    return ws && !failure && ws->stage >= WAIT_REPLY;
+}
+
 void xc_ws_free(void)
 {
     if (ws) {
