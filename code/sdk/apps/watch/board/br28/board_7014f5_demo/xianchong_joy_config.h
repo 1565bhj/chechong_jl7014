@@ -20,4 +20,12 @@ typedef char xc_joy_require_credentials[
     sizeof("" XC_JOY_BOT_ID) > 1 ? 1 : -1];
 #endif
 
+/* Set to 0 to replay the fixed-question integration test on a configured board. */
+#ifndef XC_JOY_LIVE_MIC
+#define XC_JOY_LIVE_MIC XC_JOY_DEVICE_AUTH
+#endif
+#if XC_JOY_LIVE_MIC && !XC_JOY_DEVICE_AUTH
+#error "Live microphone dialogue requires JoyInside device credentials"
+#endif
+
 #endif

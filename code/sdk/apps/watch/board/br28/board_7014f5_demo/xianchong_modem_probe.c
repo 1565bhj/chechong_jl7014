@@ -12,6 +12,10 @@
 #include "xianchong_joy_ws.h"
 #include "xianchong_opus_play.h"
 #endif
+#if XC_JOY_LIVE_MIC
+#include "xianchong_dialog.h"
+#include "xianchong_voice_input.h"
+#endif
 
 // U3 main UART0 is on the 1.8 V side of Q1/Q8. JL UART0 and UART2
 // are already used by the log and the wake-word chip respectively.
@@ -167,11 +171,14 @@ static char http_status_prefix[13];
 static u8 http_cr, http_colon;
 static unsigned socket_write_length;
 #if XC_JOY_DEVICE_AUTH
-enum { WS_QUEUE_BYTES = 4096, WS_EXCHANGE_TIMEOUT_MS = 45000 };
+enum { WS_QUEUE_BYTES = 4096, WS_EXCHANGE_TIMEOUT_MS = 45000, MIC_UPLOAD_TIMEOUT_MS = 120000 };
 struct ws_transport {
     unsigned queued;
     u32 started;
     u8 sent_any;
+#if XC_JOY_LIVE_MIC
+    u8 waiting_for_reply;
+#endif
     u8 data[WS_QUEUE_BYTES];
 };
 static struct ws_transport *ws_tx;
@@ -184,6 +191,61 @@ static char line[32 + 2 * SOCKET_WRITE_MAX > 256 ? 32 + 2 * SOCKET_WRITE_MAX : 2
 static unsigned used;
 static u8 drop_line;
 static u8 pb4_intervals;
+
+#if XC_JOY_LIVE_MIC
+enum { DIALOG_OFF, DIALOG_IDLE, DIALOG_CAPTURE, DIALOG_NETWORK, DIALOG_PLAYBACK };
+static u8 dialog_state;
+
+static void dialog_ready(void)
+{
+    dialog_state = DIALOG_IDLE;
+    puts("[JD-MIC] READY say wake word\n");
+}
+
+void xianchong_dialog_wake(void)
+{
+    if (dialog_state != DIALOG_IDLE || app_var.goto_poweroff_flag) {
+        puts("[JD-MIC] wake ignored: busy\n");
+        return;
+    }
+    if (xc_voice_record() < 0) {
+        puts("[JD-MIC] capture start failed\n");
+        dialog_ready();
+        return;
+    }
+    dialog_state = DIALOG_CAPTURE;
+}
+
+/* No sockets are open while recording. Each new round rechecks registration,
+ * modem time, CA and socket configuration before signing a fresh request. */
+static void begin_mic_network(void)
+{
+    step = SYNC;
+    waiting = attempts = got_payload = 0;
+    sim_state = reg_status = 0;
+    attach_state = 0xff;
+    memset(active_contexts, 0, sizeof(active_contexts));
+    active_lines = active_context_count = address_lines = config_lines = 0;
+    active_context_has_address = cid1_has_address = 0;
+    async_command_ok = async_result = tcp_disconnected = 0;
+    dns_ws_ipv4[0] = 0;
+    ca_exists = ca_prompt = ca_sent = ca_read_header = 0;
+    ca_read_bytes = diagnostic_errors = tls_setting = 0;
+    voice_phase = 0;
+    modem_clock_line[0] = 0;
+    modem_utc_ms = 0;
+    open_failure = http_error = http_close_error = NULL;
+    http_close = "unconfirmed";
+    http_started = http_send_count = http_send_ok = http_complete = http_peer_closed = 0;
+    rtcp_active = used = drop_line = rx_bytes = 0;
+    native_id = -1;
+    native_status = native_err = native_started = native_owned = native_request_ok = native_cleanup_uncertain = 0;
+    native_result = "inconclusive";
+    native_cleanup = "not_created";
+    dialog_state = DIALOG_NETWORK;
+    printf("[JD-MIC] NETWORK source=live_mic packets=%u\n", xc_voice_packets());
+}
+#endif
 
 /* Use literal endpoint commands, which are also safe to put in logs. */
 static const char *step_command(unsigned index)
@@ -230,8 +292,15 @@ static void finish_probe(const char *reason)
         set_native_step(step == NATIVE_REQUEST && attempts ? NATIVE_TERM : NATIVE_DELETE);
         return;
     }
-    sys_timer_del(probe_timer);
-    uart_deinit(UART_NUM_1);
+#if XC_JOY_LIVE_MIC
+    int stop_uart = app_var.goto_poweroff_flag;
+#else
+    int stop_uart = 1;
+#endif
+    if (stop_uart) {
+        sys_timer_del(probe_timer);
+        uart_deinit(UART_NUM_1);
+    }
     unsigned saved = MIN(rx_bytes, sizeof(rx_prefix));
     printf("[4G] RX bytes=%u first=%u\n", (unsigned)rx_bytes, saved);
     for (unsigned offset = 0; offset < saved; offset += 16) {
@@ -247,7 +316,7 @@ static void finish_probe(const char *reason)
         row[3 * count - 1] = '\0';
         printf("[4G] RX hex %s\n", row);
     }
-    if (reason) {
+    if (reason && step != DONE) {
         if (open_failure && step != failed_open_step) {
             printf("[4G] FAIL cmd=%s reason=%s\n", step_command(failed_open_step), open_failure);
         }
@@ -288,6 +357,16 @@ static void finish_probe(const char *reason)
     memset(modem_tx, 0, sizeof(modem_tx));
     if (!http_started) {
         printf("[WSS] END outcome=fail reason=%s\n", reason ? reason : "tls_socket_unavailable");
+    }
+#endif
+#if XC_JOY_LIVE_MIC
+    xc_voice_release();
+    if (app_var.goto_poweroff_flag) {
+        dialog_state = DIALOG_OFF;
+    } else if (xianchong_opus_play_busy()) {
+        dialog_state = DIALOG_PLAYBACK;
+    } else {
+        dialog_ready();
     }
 #endif
 }
@@ -793,7 +872,12 @@ static const char *complete_async_result(void)
             ws_tx->started = timer_get_ms();
             if (voice_phase) {
                 puts("[WSS] BEGIN host=ws.joyinside.com socket=1\n");
-                if (xc_ws_start(XC_JOY_BOT_ID, xc_auth_token(), queue_ws_write) < 0) {
+#if XC_JOY_LIVE_MIC
+                int result = xc_ws_start_mic(XC_JOY_BOT_ID, xc_auth_token(), queue_ws_write);
+#else
+                int result = xc_ws_start(XC_JOY_BOT_ID, xc_auth_token(), queue_ws_write);
+#endif
+                if (result < 0) {
                     http_error = xc_ws_error();
                 }
                 xc_auth_free();
@@ -1579,6 +1663,32 @@ static const char *accept_line(void)
 
 static void modem_tick(void *priv)
 {
+#if XC_JOY_LIVE_MIC
+    if (dialog_state != DIALOG_NETWORK) {
+        /* Drain unsolicited modem messages while the UART is not in a command
+         * transaction, including any final OK from the previous close. */
+        uart_recv_bytes(UART_NUM_1, modem_rx_chunk, sizeof(modem_rx_chunk));
+        rx_overflow = 0;
+        if (app_var.goto_poweroff_flag) {
+            dialog_state = DIALOG_OFF;
+            xc_voice_release();
+            sys_timer_del(probe_timer);
+            uart_deinit(UART_NUM_1);
+        } else if (dialog_state == DIALOG_CAPTURE) {
+            int ready = xc_voice_ready();
+            if (ready > 0) {
+                begin_mic_network();
+            } else if (ready < 0) {
+                puts("[JD-MIC] capture failed\n");
+                xc_voice_release();
+                dialog_ready();
+            }
+        } else if (dialog_state == DIALOG_PLAYBACK && !xianchong_opus_play_busy()) {
+            dialog_ready();
+        }
+        return;
+    }
+#endif
 #if XC_JOY_DEVICE_AUTH
     if (app_var.goto_poweroff_flag) {
         /* Soft poweroff releases the modem rail. Stop scheduling further writes. */
@@ -1730,6 +1840,19 @@ static void modem_tick(void *priv)
             !ws_tx->queued && xc_ws_poll(now) < 0) {
             fail_http(xc_ws_error());
         }
+        u32 exchange_timeout = WS_EXCHANGE_TIMEOUT_MS;
+#if XC_JOY_LIVE_MIC
+        if (voice_phase && ws_tx && !ws_tx->waiting_for_reply) {
+            /* Every MIPSEND waits for two UART acknowledgements. A slow
+             * upload must leave the server a full window to answer. */
+            if (!ws_tx->queued && xc_ws_question_finished()) {
+                ws_tx->waiting_for_reply = 1;
+                ws_tx->started = now;
+            } else {
+                exchange_timeout = MIC_UPLOAD_TIMEOUT_MS;
+            }
+        }
+#endif
         int complete = ws_tx && http_complete && !rtcp_active && !ws_tx->queued;
         if (ws_tx && !complete) {
             /* For the final WS close the peer disconnect may precede either
@@ -1739,7 +1862,7 @@ static void modem_tick(void *priv)
                 fail_http(voice_phase ? "ws_disconnected" : "auth_disconnected");
             } else if (attempts && now - last_send >= 5000u) {
                 fail_http(voice_phase ? "ws_send_timeout" : "auth_send_timeout");
-            } else if (now - ws_tx->started >= WS_EXCHANGE_TIMEOUT_MS) {
+            } else if (now - ws_tx->started >= exchange_timeout) {
                 fail_http(voice_phase ? "ws_exchange_timeout" : "auth_exchange_timeout");
             }
         }
@@ -1827,11 +1950,17 @@ static void modem_tick(void *priv)
         if (is_socket_open()) {
             printf("[4G] %s open command timed out; connection state unknown\n",
                    current_socket_id() ? "TLS" : "TCP");
+#if XC_JOY_LIVE_MIC
+            close_after_open_failure("open_ack_timeout");
+            return;
+#endif
         }
         finish_probe("timeout");
+#if !XC_JOY_LIVE_MIC
         if (step == SYNC && rx_bytes == 0) {
             start_pb4_scope();
         }
+#endif
         return;
     }
     if (!waiting && attempts) {
@@ -1927,6 +2056,9 @@ static int modem_probe_init(void)
         return -1;
     }
     puts("[4G] BEGIN PC1=on UART1 TX=PB4 RX=PB5 115200 8N1\n");
+#if XC_JOY_LIVE_MIC
+    dialog_ready();
+#endif
     return 0;
 }
 
