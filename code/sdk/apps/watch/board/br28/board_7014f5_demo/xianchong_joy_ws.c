@@ -8,20 +8,23 @@
 #include "xianchong_joy_ws.h"
 #include "xianchong_joy_question.h"
 #include "xianchong_opus_play.h"
+#include "xianchong_voice_input.h"
 
 enum { WAIT_HTTP, WAIT_DEFAULT, WAIT_UPDATE, UPLOAD, WAIT_REPLY, COMPLETE };
 enum { MESSAGE_MAX = 4096, REQUEST_MAX = 3072, CONTROL_MAX = 125, PING_INTERVAL_MS = 30000 };
+_Static_assert(sizeof(xc_joy_question[0]) <= XC_VOICE_PACKET_LIMIT, "fixed Opus packet exceeds upload buffer");
 struct joy_ws {
     int (*send)(const unsigned char *, unsigned);
     char request_id[37], expected_accept[29];
     unsigned char head[4], control[8 + CONTROL_MAX]; /* reserve outgoing framing for ping replies */
     unsigned head_used, frame_size, received, message_size;
-    unsigned uploaded, last_tx_ms, reply_packets, reply_bytes;
+    unsigned packet_count, frame_ms, uploaded, uploaded_bytes, last_tx_ms;
+    unsigned reply_packets, reply_bytes;
     unsigned char fin, opcode, message_opcode, stage;
-    unsigned char asr_final, agent_started, tts_done, round_done;
+    unsigned char live_mic, asr_final, agent_started, tts_done, round_done;
     char round_id[96];
     /* Poll may run halfway through an incoming WebSocket message. */
-    unsigned char upload[8 + XC_JOY_QUESTION_PACKET_BYTES];
+    unsigned char upload[8 + XC_VOICE_PACKET_LIMIT];
     char message[MESSAGE_MAX + 1];
 };
 static struct joy_ws *ws;
@@ -132,7 +135,8 @@ static int make_request(const char *bot, const char *token)
     return rc ? fail("tx_queue") : 0;
 }
 
-int xc_ws_start(const char *bot_id, const char *token, int (*queue_tx)(const unsigned char *, unsigned))
+static int start(const char *bot_id, const char *token, int (*queue_tx)(const unsigned char *, unsigned),
+                 int live_mic)
 {
     xc_ws_free();
     failure = NULL;
@@ -144,7 +148,23 @@ int xc_ws_start(const char *bot_id, const char *token, int (*queue_tx)(const uns
         return fail("tx_callback");
     }
     ws->send = queue_tx;
+    ws->live_mic = live_mic;
+    ws->packet_count = live_mic ? xc_voice_packets() : XC_JOY_QUESTION_PACKETS;
+    ws->frame_ms = live_mic ? XC_VOICE_FRAME_MS : XC_JOY_QUESTION_FRAME_MS;
+    if (!ws->packet_count) {
+        return fail("mic_empty");
+    }
     return make_request(bot_id, token);
+}
+
+int xc_ws_start(const char *bot_id, const char *token, int (*queue_tx)(const unsigned char *, unsigned))
+{
+    return start(bot_id, token, queue_tx, 0);
+}
+
+int xc_ws_start_mic(const char *bot_id, const char *token, int (*queue_tx)(const unsigned char *, unsigned))
+{
+    return start(bot_id, token, queue_tx, 1);
 }
 
 static int ascii_equal(const char *s, unsigned len, const char *lower)
@@ -285,15 +305,28 @@ int xc_ws_poll(unsigned now_ms)
     }
     int ping = ws->stage == WAIT_REPLY;
     if ((!ping && ws->stage != UPLOAD) ||
-        (ws->uploaded && now_ms - ws->last_tx_ms < (ping ? PING_INTERVAL_MS : XC_JOY_QUESTION_FRAME_MS))) {
+        (ws->uploaded && now_ms - ws->last_tx_ms < (ping ? PING_INTERVAL_MS : ws->frame_ms))) {
         return 0;
     }
-    if (ws->uploaded < XC_JOY_QUESTION_PACKETS) {
-        memcpy(ws->upload + 8, xc_joy_question[ws->uploaded], XC_JOY_QUESTION_PACKET_BYTES);
-        if (send_frame(2, ws->upload, XC_JOY_QUESTION_PACKET_BYTES)) {
+    if (ws->uploaded < ws->packet_count) {
+        const unsigned char *packet;
+        unsigned size;
+        if (ws->live_mic) {
+            packet = NULL;
+            size = xc_voice_packet(ws->uploaded, &packet);
+            if (!packet || !size || size > sizeof(ws->upload) - 8) {
+                return fail("mic_packet");
+            }
+        } else {
+            packet = xc_joy_question[ws->uploaded];
+            size = sizeof(xc_joy_question[0]);
+        }
+        memcpy(ws->upload + 8, packet, size);
+        if (send_frame(2, ws->upload, size)) {
             return -1;
         }
         ++ws->uploaded;
+        ws->uploaded_bytes += size;
         ws->last_tx_ms = now_ms;
         return 0;
     }
@@ -313,8 +346,8 @@ int xc_ws_poll(unsigned now_ms)
         return 0;
     }
     ws->stage = WAIT_REPLY;
-    printf("[JD-WS] TX CLIENT_AUDIO_FINISH packets=%u bytes=%u\n", ws->uploaded,
-           ws->uploaded * XC_JOY_QUESTION_PACKET_BYTES);
+    printf("[JD-WS] TX CLIENT_AUDIO_FINISH packets=%u bytes=%u source=%s\n",
+           ws->uploaded, ws->uploaded_bytes, ws->live_mic ? "live_mic" : "fixed_question");
     return 0;
 }
 
@@ -478,8 +511,8 @@ static int event(const cJSON *root)
     }
     ws->stage = UPLOAD;
     puts("[JD-WS] PASS SERVER_VOICE_CHAT_UPDATED code=200 input=opus/16000 output=opus/16000 frame_ms=20 cbr=true binary=true\n");
-    printf("[JD-WS] TX question packets=%u frame_ms=%u\n",
-           (unsigned)XC_JOY_QUESTION_PACKETS, (unsigned)XC_JOY_QUESTION_FRAME_MS);
+    printf("[JD-WS] TX question packets=%u frame_ms=%u source=%s\n",
+           ws->packet_count, ws->frame_ms, ws->live_mic ? "live_mic" : "fixed_question");
     return 0;
 }
 

@@ -7,6 +7,9 @@
  * A successful feed queues a normal close after the whole audio round. */
 int xc_ws_start(const char *bot_id, const char *token,
                 int (*queue_tx)(const unsigned char *, unsigned));
+/* The caller retains the encoded microphone recording for the session. */
+int xc_ws_start_mic(const char *bot_id, const char *token,
+                    int (*queue_tx)(const unsigned char *, unsigned));
 int xc_ws_poll(unsigned now_ms); /* -1 error, 0 waiting or one frame queued */
 int xc_ws_feed(const unsigned char *data, unsigned len); /* -1 error, 0 waiting, 1 complete */
 const char *xc_ws_error(void);
