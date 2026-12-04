@@ -25,6 +25,7 @@ static struct {
     const struct xc_opus_encoder_ops *ops;
     u8 *work;
     void (*read)(u32 pos, s16 *pcm, u16 count);
+    int (*store)(unsigned index, const u8 *packet, u16 bytes);
     u32 id, samples, pos, seq, bytes, crc;
     u16 packet_bytes;
     u8 bad_packet;
@@ -48,10 +49,16 @@ static void xc_opus_packet_out(void *priv, u8 *packet, u16 bytes)
         xc_opus_enc.bad_packet = 1;
         return;
     }
+    if (xc_opus_enc.store && xc_opus_enc.store(xc_opus_enc.seq, packet, bytes)) {
+        xc_opus_enc.bad_packet = 1;
+        return;
+    }
     for (u16 i = 0; i < bytes; i++) {
         u8 value = packet[i];
-        xc_opus_enc.hex[2 * i] = hex[value >> 4];
-        xc_opus_enc.hex[2 * i + 1] = hex[value & 15];
+        if (!xc_opus_enc.store) {
+            xc_opus_enc.hex[2 * i] = hex[value >> 4];
+            xc_opus_enc.hex[2 * i + 1] = hex[value & 15];
+        }
         xc_opus_enc.crc ^= value;
         for (int bit = 0; bit < 8; bit++) {
             xc_opus_enc.crc = (xc_opus_enc.crc >> 1) ^ ((xc_opus_enc.crc & 1) ? 0xedb88320u : 0);
@@ -71,7 +78,8 @@ static void xc_opus_encode_stop(void)
 
 // The caller owns the source until completion or stop. Start, tick and stop
 // all run in app_core; no codec callback survives a call to run().
-static int xc_opus_encode_start(u32 id, u32 samples, void (*read)(u32, s16 *, u16))
+static int xc_opus_encode_start(u32 id, u32 samples, void (*read)(u32, s16 *, u16),
+                                int (*store)(unsigned, const u8 *, u16))
 {
     static struct xc_opus_encoder_io io = {
         .input = xc_opus_pcm_in,
@@ -95,6 +103,7 @@ static int xc_opus_encode_start(u32 id, u32 samples, void (*read)(u32, s16 *, u1
     xc_opus_enc.id = id;
     xc_opus_enc.samples = samples;
     xc_opus_enc.read = read;
+    xc_opus_enc.store = store;
     xc_opus_enc.pos = xc_opus_enc.seq = xc_opus_enc.bytes = 0;
     xc_opus_enc.crc = 0xffffffffu;
     // Quality 1 selects 32 kbit/s. Upper format bits zero select raw Opus.
@@ -125,8 +134,10 @@ static int xc_opus_encode_tick(void)
         xc_opus_encode_stop();
         return -1;
     }
-    printf("[OPUS] DATA id=%u seq=%u samples=%u bytes=%u hex=%s\n",
-           xc_opus_enc.id, xc_opus_enc.seq, points, (unsigned)xc_opus_enc.packet_bytes, xc_opus_enc.hex);
+    if (!xc_opus_enc.store) {
+        printf("[OPUS] DATA id=%u seq=%u samples=%u bytes=%u hex=%s\n",
+               xc_opus_enc.id, xc_opus_enc.seq, points, (unsigned)xc_opus_enc.packet_bytes, xc_opus_enc.hex);
+    }
     xc_opus_enc.seq++;
     xc_opus_enc.bytes += xc_opus_enc.packet_bytes;
     if (xc_opus_enc.pos < xc_opus_enc.samples) {

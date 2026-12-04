@@ -9,6 +9,7 @@
 #include "aec_user.h"
 #include "tone_player.h"
 #include "xianchong_mic_capture.h"
+#include "xianchong_voice_input.h"
 #include "xianchong_opus_encode.h"
 #include "xianchong_opus_play.h"
 #include "xianchong_residual_echo.h"
@@ -102,6 +103,16 @@ _Static_assert(sizeof(struct export_frame) == 4 && MIC_FRAMES % RT_BLOCK == 0 &&
 enum capture_phase { IDLE, SELF_TEST, WARMING, RECORDING, REPORTING, COMPARING_AGC, EXPORTING, ENCODING_OPUS };
 static enum capture_phase phase;
 static u8 opus_capture_done;
+#define VOICE_PACKETS (MIC_FRAMES / XC_OPUS_FRAME)
+#define VOICE_PACKET_BYTES 80u // SDK quality 1, 32 kbit/s CBR, 20 ms per packet.
+_Static_assert(XC_OPUS_FRAME * 1000u == MIC_RATE * XC_VOICE_FRAME_MS &&
+               XC_VOICE_PACKET_LIMIT == XC_OPUS_PACKET_LIMIT && MIC_FRAMES % XC_OPUS_FRAME == 0,
+               "voice recording and transport Opus format");
+static struct {
+    enum { VOICE_IDLE, VOICE_RECORDING, VOICE_READY } state;
+    u8 *data;
+    unsigned count;
+} voice;
 static u8 shutting_down, adc_open, aec_acquired, playback_active, cpu_clock_active;
 static u32 capture_id, started_at, offset, crc;
 static u32 cpu_clock_before_hz, cpu_clock_during_hz;
@@ -118,6 +129,28 @@ static unsigned slow_cursor;
 static const char *report_error;
 static s16 near_input[RT_BLOCK], far_input[RT_BLOCK], linear_output[RT_BLOCK];
 static s16 test_mic[RT_BLOCK];
+
+static void discard_voice(void)
+{
+    free(voice.data);
+    memset(&voice, 0, sizeof(voice));
+}
+
+static int store_question(unsigned index, const u8 *packet, u16 bytes)
+{
+    if (index != voice.count || index >= VOICE_PACKETS || bytes != VOICE_PACKET_BYTES) {
+        return -1;
+    }
+    if (!index) {
+        voice.data = malloc(VOICE_PACKETS * VOICE_PACKET_BYTES);
+        if (!voice.data) {
+            return -1;
+        }
+    }
+    memcpy(voice.data + index * VOICE_PACKET_BYTES, packet, bytes);
+    voice.count++;
+    return 0;
+}
 
 // One producer (ADC IRQ) publishes blocks, one task retires them after use.
 // queued - completed includes the block currently being processed.
@@ -300,7 +333,7 @@ static void capture_worker(void *priv)
         u32 end = xc_rt_clock_us();
         u32 cost = end - begin;
         u32 response = end - input->arrival_us;
-        if (!err && (response > BLOCK_US || times.v4_us[0] > HOP_US || times.v4_us[1] > HOP_US)) {
+        if (slow_blocks && !err && (response > BLOCK_US || times.v4_us[0] > HOP_US || times.v4_us[1] > HOP_US)) {
             // This worker owns the slot until completed advances. At most one
             // entry per captured block, including blocks delayed only in FIFO.
             struct slow_block *slow = &slow_blocks[rt.slow_count++];
@@ -404,7 +437,9 @@ static void print_rt_summary(void)
     printf("[RT] V4 id=%u live_hops=%u flush_hops=%u budget_us=%u total_us=%u max_us=%u over=%u\n",
            capture_id, rt.live_hops, rt.flush_hops, (unsigned)HOP_US, rt.hop_total_us,
            rt.hop_max_us, rt.hop_over_budget);
-    printf("[RT] TRACE id=%u slow_blocks=%u\n", capture_id, rt.slow_count);
+    if (slow_blocks) {
+        printf("[RT] TRACE id=%u slow_blocks=%u\n", capture_id, rt.slow_count);
+    }
     if (tone_request_frame) {
         printf("[RT] PLAY id=%u end_frame=%u interrupted=%u dac_files=%u dac_primed_files=%u "
                "dac_polls=%u dac_empty_polls=%u\n",
@@ -477,6 +512,9 @@ static void release_capture(void)
     agc_state = NULL;
     free(samples);
     samples = NULL;
+    if (voice.state == VOICE_RECORDING) {
+        discard_voice();
+    }
     phase = IDLE;
 }
 
@@ -542,10 +580,11 @@ static void agc_tick(void)
     printf("[AGC] END id=%u samples=%u changed=%u\n", capture_id, agc_offset, agc_changed);
     free(agc_state);
     agc_state = NULL;
-    if (!opus_capture_done) {
+    if (voice.state == VOICE_RECORDING || !opus_capture_done) {
         phase = ENCODING_OPUS;
         clock_add_set(XIANCHONG_RT_CLK);
-        if (xc_opus_encode_start(capture_id, MIC_FRAMES, read_agc_samples)) {
+        if (xc_opus_encode_start(capture_id, MIC_FRAMES, read_agc_samples,
+                                 voice.state == VOICE_RECORDING ? store_question : NULL)) {
             release_capture();
         }
         return;
@@ -726,7 +765,15 @@ static void capture_tick(void *priv)
     if (phase == ENCODING_OPUS) {
         int result = xc_opus_encode_tick();
         if (result != 0) {
-            opus_capture_done = result > 0;
+            if (voice.state == VOICE_RECORDING) {
+                if (result > 0 && voice.count == VOICE_PACKETS) {
+                    voice.state = VOICE_READY;
+                    printf("[JD-MIC] READY packets=%u bytes=%u frame_ms=%u\n",
+                           voice.count, voice.count * VOICE_PACKET_BYTES, XC_VOICE_FRAME_MS);
+                }
+            } else {
+                opus_capture_done = result > 0;
+            }
             release_capture();
         }
         return;
@@ -755,7 +802,8 @@ static void capture_tick(void *priv)
             return;
         }
         printf("[MIC] RECORD id=%u case=%s duration_ms=%u mic_gain=%u ref_gain=%u\n",
-               capture_id, case_names[scenario], MIC_CAPTURE_MS, (unsigned)MIC_GAIN, (unsigned)REF_GAIN);
+               capture_id, voice.state == VOICE_RECORDING ? "question" : case_names[scenario],
+               MIC_CAPTURE_MS, (unsigned)MIC_GAIN, (unsigned)REF_GAIN);
         started_at = timer_get_ms();
         phase = RECORDING;
         spin_lock(&rt_lock);
@@ -764,7 +812,8 @@ static void capture_tick(void *priv)
     } else if (phase == RECORDING) {
         if (tone_interrupted) {
             abort_capture("tone_interrupted");
-        } else if (scenario <= DOUBLE_TALK && !tone_request_frame && frames >= TONE_AT_FRAME) {
+        } else if (voice.state != VOICE_RECORDING && scenario <= DOUBLE_TALK &&
+                   !tone_request_frame && frames >= TONE_AT_FRAME) {
             tone_request_frame = frames;
             if (frames > TONE_AT_FRAME + MIC_RATE / 10) {
                 abort_capture("late_tone_request");
@@ -791,7 +840,7 @@ static void capture_tick(void *priv)
                 abort_capture("adc_timing");
                 return;
             }
-            if (scenario <= DOUBLE_TALK &&
+            if (voice.state != VOICE_RECORDING && scenario <= DOUBLE_TALK &&
                 (tone_end_frame < tone_request_frame + MIC_RATE * 4 ||
                  tone_end_frame > MIC_FRAMES - MIC_RATE / 10)) {
                 abort_capture("tone_timing");
@@ -810,7 +859,7 @@ int xianchong_mic_capture_busy(void)
     return phase != IDLE;
 }
 
-void xianchong_mic_capture_request(void)
+static void capture_request(int for_dialogue)
 {
     if (shutting_down || app_var.goto_poweroff_flag) {
         return;
@@ -827,7 +876,7 @@ void xianchong_mic_capture_request(void)
         }
         return;
     }
-    if (!selftest_done) {
+    if (!for_dialogue && !selftest_done) {
         if (bt_audio_is_running() || tone_get_status()) {
             puts("[AEC-TEST] ABORT reason=audio_busy blocks=0\n");
             return;
@@ -863,8 +912,8 @@ void xianchong_mic_capture_request(void)
     samples = malloc(MIC_FRAMES * sizeof(*samples));
     fifo = malloc(RT_FIFO_BLOCKS * sizeof(*fifo));
     residual_state = malloc(xc_residual_bytes());
-    slow_blocks = malloc(RT_BLOCKS * sizeof(*slow_blocks));
-    if (!samples || !fifo || !residual_state || !slow_blocks) {
+    slow_blocks = for_dialogue ? NULL : malloc(RT_BLOCKS * sizeof(*slow_blocks));
+    if (!samples || !fifo || !residual_state || (!for_dialogue && !slow_blocks)) {
         abort_capture("no_ram");
         return;
     }
@@ -894,7 +943,64 @@ void xianchong_mic_capture_request(void)
         abort_capture("no_timer");
         return;
     }
-    printf("[MIC] PREPARE id=%u case=%s wait_ms=%u\n", capture_id, case_names[scenario], MIC_PREPARE_MS);
+    printf("[MIC] PREPARE id=%u case=%s wait_ms=%u\n", capture_id,
+           for_dialogue ? "question" : case_names[scenario], MIC_PREPARE_MS);
+}
+
+void xianchong_mic_capture_request(void)
+{
+    if (voice.state == VOICE_IDLE) {
+        capture_request(0);
+    }
+}
+
+int xc_voice_record(void)
+{
+    if (voice.state != VOICE_IDLE || phase != IDLE) {
+        return -1;
+    }
+    voice.state = VOICE_RECORDING;
+    capture_request(1);
+    if (phase == IDLE) {
+        discard_voice();
+        return -1;
+    }
+    return 0;
+}
+
+int xc_voice_ready(void)
+{
+    if (voice.state == VOICE_RECORDING) {
+        return 0;
+    }
+    return voice.state == VOICE_READY ? 1 : -1;
+}
+
+unsigned xc_voice_packets(void)
+{
+    return voice.state == VOICE_READY ? voice.count : 0;
+}
+
+unsigned xc_voice_packet(unsigned index, const u8 **data)
+{
+    if (!data) {
+        return 0;
+    }
+    *data = NULL;
+    if (index >= xc_voice_packets()) {
+        return 0;
+    }
+    *data = voice.data + index * VOICE_PACKET_BYTES;
+    return VOICE_PACKET_BYTES;
+}
+
+void xc_voice_release(void)
+{
+    if (voice.state == VOICE_RECORDING) {
+        release_capture();
+    } else {
+        discard_voice();
+    }
 }
 
 void xianchong_mic_capture_shutdown(void)
@@ -904,5 +1010,6 @@ void xianchong_mic_capture_shutdown(void)
     if (phase != IDLE) {
         abort_capture("shutdown");
     }
+    discard_voice();
 }
 #endif
