@@ -1602,7 +1602,7 @@ static void modem_tick(void *priv)
         n = 0;
         rx_overflow = rtcp_active = used = drop_line = 0;
     }
-    u32 now = timer_get_ms();
+    u32 rx_time = timer_get_ms();
     // Count bytes delivered by UART1 before text framing, including binary and echo.
     if (n > 0) {
         if (rx_bytes < sizeof(rx_prefix)) {
@@ -1636,7 +1636,7 @@ static void modem_tick(void *priv)
                     finish_probe("ca_read_mismatch");
                     return;
                 }
-                ca_read_activity = now;
+                ca_read_activity = rx_time;
                 continue;
             }
             if (!ca_read_header && !drop_line && c == ',' && used >= 12 &&
@@ -1647,7 +1647,7 @@ static void modem_tick(void *priv)
                     return;
                 }
                 ca_read_header = 1;
-                ca_read_activity = now;
+                ca_read_activity = rx_time;
                 used = 0;
                 continue;
             }
@@ -1662,7 +1662,7 @@ static void modem_tick(void *priv)
                 if (err && http_started && step == TLS_CLOSE &&
                     (!strcmp(err, "modem_error") || !strcmp(err, "tls_close_failed"))) {
                     http_close_error = err;
-                    http_close_error_at = now;
+                    http_close_error_at = rx_time;
                     err = NULL;
                 }
                 if (err || step == DONE) {
@@ -1691,6 +1691,9 @@ static void modem_tick(void *priv)
             line[used++] = c == '\t' ? ' ' : c;
         }
     }
+    /* A TLS open result in this batch can start an exchange. Sample after RX
+     * so unsigned elapsed time stays valid even when the tick rolls over. */
+    u32 now = timer_get_ms();
     if (step == NATIVE_REQUEST && attempts) {
         if (native_request_ok && (native_status || native_err)) {
             native_result = native_err ? "module_error" : "http";
