@@ -4,12 +4,11 @@
 #include "system/includes.h"
 #include "asm/power/p11.h"
 #include "../uart_v1.h"
-#ifndef XC_JOY_WS_PROVISIONED
-#define XC_JOY_WS_PROVISIONED 0
-#endif
-#if XC_JOY_WS_PROVISIONED
+#include "xianchong_joy_config.h"
+#if XC_JOY_DEVICE_AUTH
 #include "app_main.h"
-#include "xianchong_joy_lab_credentials.h"
+#include "xianchong_joy_clock.h"
+#include "xianchong_joy_auth.h"
 #include "xianchong_joy_ws.h"
 #endif
 
@@ -50,7 +49,9 @@ static char root_ca_pem[] __attribute__((aligned(4))) =
     "WD9f\r\n"
     "-----END CERTIFICATE-----\r\n";
 #define ROOT_CA_NAME "xc_gsr3.cer"
-// Socket 0 remains the plain TCP probe. The TLS probe exclusively uses socket/context 1.
+/* Socket 0 checks plain TCP. Auth and WSS use separate socket IDs so delayed
+ * receive/close URCs from the token endpoint cannot affect the voice endpoint.
+ * Both sockets bind the same verified SSL context 1. */
 static const struct {
     const char *key;
     const char *value;
@@ -66,6 +67,21 @@ static const struct {
     { "autofree", "0" },      // A peer disconnect releases this socket
 };
 static char tls_config_command[96];
+#if XC_JOY_DEVICE_AUTH
+static u8 voice_phase;
+static char modem_clock_line[48];
+static u32 modem_clock_tick;
+static unsigned long long modem_utc_ms;
+#endif
+
+static int tls_socket(void)
+{
+#if XC_JOY_DEVICE_AUTH
+    return voice_phase ? 1 : 2;
+#else
+    return 1;
+#endif
+}
 static unsigned tls_setting;
 static char ca_write_command[64];
 static char tcp_open_command[96];
@@ -149,7 +165,7 @@ static unsigned http_status, http_header_bytes, http_total, http_line_bytes;
 static char http_status_prefix[13];
 static u8 http_cr, http_colon;
 static unsigned socket_write_length;
-#if XC_JOY_WS_PROVISIONED
+#if XC_JOY_DEVICE_AUTH
 enum { WS_QUEUE_BYTES = 4096, WS_EXCHANGE_TIMEOUT_MS = 45000 };
 struct ws_transport {
     unsigned queued;
@@ -166,6 +182,22 @@ static char line[256];
 static unsigned used;
 static u8 drop_line;
 static u8 pb4_intervals;
+
+/* Use literal endpoint commands, which are also safe to put in logs. */
+static const char *step_command(unsigned index)
+{
+#if XC_JOY_DEVICE_AUTH
+    if (!voice_phase) {
+        if (index == TLS_OPEN) {
+            return "AT+MIPOPEN=2,\"TCP\",\"api.joyinside.com\",443,60,0";
+        }
+        if (index == TLS_CLOSE) {
+            return "AT+MIPCLOSE=2";
+        }
+    }
+#endif
+    return commands[index];
+}
 
 static void modem_irq(uart_dev port, enum uart_event_v1 event)
 {
@@ -187,7 +219,7 @@ static void finish_probe(const char *reason)
 {
     if (reason && native_owned && step < NATIVE_DELETE &&
         strcmp(reason, "modem_restarted") && strcmp(reason, "poweroff")) {
-        printf("[4G] Native HTTPS failure cmd=%s reason=%s\n", commands[step], reason);
+        printf("[4G] Native HTTPS failure cmd=%s reason=%s\n", step_command(step), reason);
         if (waiting && strcmp(reason, "native_modem_error")) {
             // A late OK for this command might later look like the cleanup reply.
             native_cleanup_uncertain = 1;
@@ -215,13 +247,13 @@ static void finish_probe(const char *reason)
     }
     if (reason) {
         if (open_failure && step != failed_open_step) {
-            printf("[4G] FAIL cmd=%s reason=%s\n", commands[failed_open_step], open_failure);
+            printf("[4G] FAIL cmd=%s reason=%s\n", step_command(failed_open_step), open_failure);
         }
-        printf("[4G] FAIL cmd=%s reason=%s\n", commands[step], reason);
+        printf("[4G] FAIL cmd=%s reason=%s\n", step_command(step), reason);
     }
     if (http_started) {
-#if XC_JOY_WS_PROVISIONED
-        int passed = !reason && !http_error && http_complete && ws_tx && !ws_tx->queued;
+#if XC_JOY_DEVICE_AUTH
+        int passed = voice_phase && !reason && !http_error && http_complete && ws_tx && !ws_tx->queued;
         printf("[WSS] END outcome=%s close=%s reason=%s\n", passed ? "pass" : "fail",
                http_close, reason ? reason : http_error ? http_error : "none");
         xc_ws_free();
@@ -245,7 +277,8 @@ static void finish_probe(const char *reason)
         printf("[4G] Native HTTPS END socket=559 result=%s status=%d err=%d cleanup=%s\n",
                native_result, native_status, native_err, native_cleanup);
     }
-#if XC_JOY_WS_PROVISIONED
+#if XC_JOY_DEVICE_AUTH
+    xc_auth_free();
     if (!http_started) {
         printf("[WSS] END outcome=fail reason=%s\n", reason ? reason : "tls_socket_unavailable");
     }
@@ -600,25 +633,53 @@ static int is_async_query(void)
 
 static int current_socket_id(void)
 {
-    return step >= TLS_OPEN;
+    return step >= TLS_OPEN ? tls_socket() : 0;
+}
+
+static int is_socket_setting(const char *key)
+{
+    return !strcmp(key, "ssl") || !strcmp(key, "encoding") || !strcmp(key, "autofree");
 }
 
 static void prepare_tls_config_command(void)
 {
     const char *key = tls_settings[tls_setting].key;
-    const char *name = !strcmp(key, "ssl") || !strcmp(key, "encoding") || !strcmp(key, "autofree")
-                       ? "MIPCFG" : "MSSLCFG";
-    snprintf(tls_config_command, sizeof(tls_config_command), "AT+%s=\"%s\",1%s%s",
-             name, key, step == TLS_SET ? "," : "",
+    int per_socket = is_socket_setting(key);
+    const char *name = per_socket ? "MIPCFG" : "MSSLCFG";
+    snprintf(tls_config_command, sizeof(tls_config_command), "AT+%s=\"%s\",%d%s%s",
+             name, key, per_socket ? tls_socket() : 1, step == TLS_SET ? "," : "",
              step == TLS_SET ? tls_settings[tls_setting].value : "");
 }
+
+#if XC_JOY_DEVICE_AUTH
+/* Switch endpoints only after the entire POST was acknowledged, the token
+ * validated and the first socket released. Socket 1 has its own MIPCFG. */
+static int start_voice_phase(void)
+{
+    if (voice_phase || !http_complete || http_error || !ws_tx || ws_tx->queued ||
+        !xc_auth_token()) {
+        return 0;
+    }
+    voice_phase = 1;
+    step = TLS_SET;
+    tls_setting = 0;
+    prepare_tls_config_command();
+    ws_tx->sent_any = 0;
+    http_started = http_complete = http_send_ok = http_send_count = http_peer_closed = 0;
+    http_close_error = NULL;
+    http_close = "unconfirmed";
+    waiting = attempts = async_command_ok = async_result = tcp_disconnected = got_payload = 0;
+    used = drop_line = rtcp_active = 0;
+    return 1;
+}
+#endif
 
 static int tls_config_matches(const char *p)
 {
     const char *key = tls_settings[tls_setting].key;
     char field[65];
     if (!read_quoted_field(&p, field, sizeof(field)) || strcmp(field, key) || *p++ != ',' ||
-        read_field(&p) != 1 || *p++ != ',') {
+        read_field(&p) != (is_socket_setting(key) ? tls_socket() : 1) || *p++ != ',') {
         return 0;
     }
     if (!strcmp(key, "cert")) {
@@ -647,7 +708,7 @@ static void close_after_open_failure(const char *reason);
 static void prepare_socket_send(const u8 *data, unsigned bytes)
 {
     static const char hex[] = "0123456789ABCDEF";
-    unsigned n = snprintf(http_send_command, sizeof(http_send_command), "AT+MIPSEND=1,%u,\"", bytes);
+    unsigned n = snprintf(http_send_command, sizeof(http_send_command), "AT+MIPSEND=%d,%u,\"", tls_socket(), bytes);
     for (unsigned i = 0; i < bytes; i++) {
         u8 c = data[i];
         http_send_command[n++] = hex[c >> 4];
@@ -657,7 +718,7 @@ static void prepare_socket_send(const u8 *data, unsigned bytes)
     socket_write_length = bytes;
 }
 
-#if XC_JOY_WS_PROVISIONED
+#if XC_JOY_DEVICE_AUTH
 /* The protocol can queue the next frame while the last MIPSEND is awaiting OK. */
 static int queue_ws_write(const unsigned char *data, unsigned len)
 {
@@ -684,7 +745,7 @@ static const char *complete_async_result(void)
         return NULL;
     }
     if (async_result == ASYNC_FAILURE) {
-        if (step == TLS_OPEN && tls_open_code == 559) {
+        if (step == TLS_OPEN && tls_socket() == 1 && tls_open_code == 559) {
             puts("[4G] Native HTTPS BEGIN socket=559 host=ws.joyinside.com context=1\n");
             native_started = 1;
             set_native_step(TLS_559_STATE);
@@ -694,7 +755,7 @@ static const char *complete_async_result(void)
         if (step == DNS_QUERY || step == DNS_WS_QUERY) {
             return "dns_no_address";
         }
-        if (current_socket_id() == 1) {
+        if (current_socket_id()) {
             return is_socket_open() ? "tls_open_failed" : "tls_close_failed";
         }
         return step == TCP_OPEN ? "tcp_open_failed" : "tcp_close_failed";
@@ -712,17 +773,36 @@ static const char *complete_async_result(void)
     } else if (step == TCP_OPEN) {
         puts("[4G] PASS TCP ws.joyinside.com:443 id=0\n");
     } else if (step == TLS_OPEN) {
-        puts("[4G] PASS TLS handshake ws.joyinside.com:443 id=1\n");
+        printf("[4G] PASS TLS handshake %s:443 id=%d\n",
+               tls_socket() == 2 ? "api.joyinside.com" : "ws.joyinside.com", tls_socket());
         http_started = 1;
-#if XC_JOY_WS_PROVISIONED
-        puts("[WSS] BEGIN host=ws.joyinside.com socket=1\n");
-        ws_tx = zalloc(sizeof(*ws_tx));
+#if XC_JOY_DEVICE_AUTH
+        if (!ws_tx) {
+            ws_tx = zalloc(sizeof(*ws_tx));
+        }
         if (!ws_tx) {
             http_error = "out_of_memory";
         } else {
             ws_tx->started = timer_get_ms();
-            if (xc_ws_start(XC_JOY_BOT_ID, XC_JOY_ACCESS_TOKEN, queue_ws_write) < 0) {
-                http_error = xc_ws_error();
+            if (voice_phase) {
+                puts("[WSS] BEGIN host=ws.joyinside.com socket=1\n");
+                if (xc_ws_start(XC_JOY_BOT_ID, xc_auth_token(), queue_ws_write) < 0) {
+                    http_error = xc_ws_error();
+                }
+                xc_auth_free();
+            } else {
+                char stamp[14];
+                unsigned long long ms = modem_utc_ms + (u32)(timer_get_ms() - modem_clock_tick);
+                stamp[13] = 0;
+                for (int i = 12; i >= 0; --i) {
+                    stamp[i] = '0' + ms % 10;
+                    ms /= 10;
+                }
+                puts("[JD-AUTH] BEGIN host=api.joyinside.com socket=2\n");
+                if (xc_auth_start(XC_JOY_ACCESS_KEY_ID, XC_JOY_ACCESS_KEY_SECRET, XC_JOY_BOT_ID,
+                                  stamp, queue_ws_write) < 0) {
+                    http_error = xc_auth_error();
+                }
             }
         }
 #else
@@ -740,7 +820,7 @@ static const char *complete_async_result(void)
         puts("[4G] PASS TCP close id=0\n");
         puts("[4G] TLS diagnostic BEGIN read-only\n");
     } else if (step == TLS_CLOSE) {
-        puts("[4G] PASS TLS close id=1\n");
+        printf("[4G] PASS TLS close id=%d\n", tls_socket());
         http_close = "closed";
         step = DONE;
         return NULL;
@@ -871,21 +951,26 @@ static const char *complete_command(void)
         if (step == TLS_VERIFY && !got_payload) {
             return "tls_config_missing";
         }
-        printf("[4G] RX OK cmd=%s\n", commands[step]);
+        printf("[4G] RX OK cmd=%s\n", step_command(step));
         waiting = attempts = got_payload = 0;
         if (++tls_setting == sizeof(tls_settings) / sizeof(tls_settings[0])) {
             tls_setting = 0;
             step++;
         }
         if (step == TLS_OPEN) {
-            puts("[4G] TLS config verified context=1 socket=1\n");
+            printf("[4G] TLS config verified context=1 socket=%d\n", tls_socket());
         } else {
             prepare_tls_config_command();
         }
         return NULL;
     }
     if (step >= CLOCK_QUERY && step <= SSL_CERT_LIST) {
-        printf("[4G] diagnostic cmd=%s result=OK\n", commands[step]);
+#if XC_JOY_DEVICE_AUTH
+        if ((step == CLOCK_QUERY && !modem_clock_line[0]) || (step == TIMEZONE_QUERY && !modem_utc_ms)) {
+            return "network_clock_missing";
+        }
+#endif
+        printf("[4G] diagnostic cmd=%s result=OK\n", step_command(step));
         waiting = attempts = 0;
         if (step == SSL_CERT_LIST) {
             printf("[4G] TLS diagnostic END errors=%u\n", (unsigned)diagnostic_errors);
@@ -899,7 +984,7 @@ static const char *complete_command(void)
         return NULL;
     }
     if (is_async_query()) {
-        printf("[4G] RX OK cmd=%s\n", commands[step]);
+        printf("[4G] RX OK cmd=%s\n", step_command(step));
         waiting = 0;
         async_command_ok = 1;
         return complete_async_result();
@@ -908,7 +993,7 @@ static const char *complete_command(void)
         step != CONTEXT_QUERY && step != ACTIVE_QUERY && step != ADDRESS_QUERY) {
         return step <= REVISION ? "missing_identity" : "missing_query_result";
     }
-    printf("[4G] RX OK cmd=%s\n", commands[step]);
+    printf("[4G] RX OK cmd=%s\n", step_command(step));
     waiting = got_payload = 0;
     if (step == SIM_QUERY && sim_state != SIM_READY) {
         if (sim_state == SIM_UNAVAILABLE) {
@@ -1058,9 +1143,9 @@ static int begin_rtcp(void)
     }
     int length = data_length(p, 65535);
     rtcp_active = 1;
-    rtcp_ours = id == 1 && step == HTTPS_HEAD;
+    rtcp_ours = id == tls_socket() && step == HTTPS_HEAD;
     rtcp_hex_left = length < 0 ? 0 : 2 * (unsigned)length;
-#if XC_JOY_WS_PROVISIONED
+#if XC_JOY_DEVICE_AUTH
     int sent = ws_tx && ws_tx->sent_any;
 #else
     int sent = attempts;
@@ -1070,6 +1155,17 @@ static int begin_rtcp(void)
     }
     used = 0;
     return 1;
+}
+
+static int expect_socket_urc(void)
+{
+#if XC_JOY_DEVICE_AUTH
+    /* An rtcp record may arrive after socket 2 closes, even while configuring
+     * socket 1. Consume its hex without leaking its contents into AT logs. */
+    return http_started || voice_phase;
+#else
+    return http_started;
+#endif
 }
 
 static void accept_rtcp_digit(u8 c)
@@ -1103,10 +1199,10 @@ static void accept_rtcp_digit(u8 c)
         rtcp_high = digit << 4;
     } else {
         u8 byte = rtcp_high | digit;
-#if XC_JOY_WS_PROVISIONED
-        int rc = xc_ws_feed(&byte, 1);
+#if XC_JOY_DEVICE_AUTH
+        int rc = voice_phase ? xc_ws_feed(&byte, 1) : xc_auth_feed(&byte, 1);
         if (rc < 0) {
-            fail_http(xc_ws_error());
+            fail_http(voice_phase ? xc_ws_error() : xc_auth_error());
         } else if (rc == 1) {
             http_complete = 1;
         }
@@ -1123,9 +1219,9 @@ static void accept_http_control(void)
     } else if (!strncmp(line, "+MIPSEND:", 9) && attempts) {
         const char *p = line + 9;
         int id = read_field(&p);
-        if (id < 0 || (id == 1 && (*p++ != ',' || data_length(p, 8192) != (int)socket_write_length))) {
+        if (id < 0 || (id == tls_socket() && (*p++ != ',' || data_length(p, 8192) != (int)socket_write_length))) {
             fail_http("http_send_length");
-        } else if (id == 1) {
+        } else if (id == tls_socket()) {
             http_send_count = 1;
         }
     } else if (!strcmp(line, "ERROR") || !strncmp(line, "+CME ERROR", 10)) {
@@ -1135,7 +1231,7 @@ static void accept_http_control(void)
         if (!strncmp(p, "\"drop\",", 7) || !strncmp(p, "\"rtcp\",", 7)) {
             p += 7;
             int id = read_field(&p);
-            if (id == 1 || id < 0) {
+            if (id == tls_socket() || id < 0) {
                 // A well-framed rtcp record was consumed by the streaming parser.
                 fail_http("http_receive_record");
             }
@@ -1251,7 +1347,7 @@ static const char *accept_native_line(void)
 
 static const char *accept_line(void)
 {
-    if (!strcmp(line, commands[step])) {
+    if (!strcmp(line, step_command(step))) {
         return NULL;
     }
     if (step >= TLS_SET && !strcmp(line, "+MATREADY")) {
@@ -1272,13 +1368,29 @@ static const char *accept_line(void)
                     if (cause < 1 || cause > 3 || *p) {
                         fail_http("http_invalid_disconnect");
                     } else {
-                        printf("[4G] tls disconnected id=1 cause=%d\n", cause);
+                        printf("[4G] tls disconnected id=%d cause=%d\n", id, cause);
                         http_peer_closed = 1;
                         http_close = cause == 1 ? "peer_closed" : "disconnected";
                         if (cause != 1) {
                             fail_http("http_abnormal_disconnect");
                         }
+#if XC_JOY_DEVICE_AUTH
+                        if (!voice_phase && !http_complete && !http_error && cause == 1) {
+                            if (xc_auth_eof() == 1) {
+                                http_complete = 1;
+                            } else {
+                                fail_http(xc_auth_error());
+                            }
+                        }
+#endif
                         if (step == TLS_CLOSE) {
+#if XC_JOY_DEVICE_AUTH
+                            /* An untagged OK for a solicited MIPCLOSE can arrive
+                             * after disconn. Drain it before issuing the next AT. */
+                            if (!voice_phase && attempts && !async_command_ok && !http_close_error) {
+                                return NULL;
+                            }
+#endif
                             step = DONE;
                         }
                     }
@@ -1304,6 +1416,13 @@ static const char *accept_line(void)
         accept_http_control();
         return NULL;
     }
+#if XC_JOY_DEVICE_AUTH
+    if (!voice_phase && step == TLS_CLOSE && http_peer_closed &&
+        (!strcmp(line, "OK") || !strcmp(line, "ERROR") || !strncmp(line, "+CME ERROR", 10))) {
+        step = DONE;
+        return NULL;
+    }
+#endif
     if (http_close_error) {
         // With autofree=0, close may fail just before the peer-close URC reaches UART.
         return NULL;
@@ -1327,8 +1446,13 @@ static const char *accept_line(void)
     }
     if (modem_error) {
         printf("[4G] RX %s\n", line);
+#if XC_JOY_DEVICE_AUTH
+        if (step == CLOCK_QUERY || step == TIMEZONE_QUERY) {
+            return "network_clock_unavailable";
+        }
+#endif
         if (step >= CLOCK_QUERY && step <= SSL_CERT_LIST) {
-            printf("[4G] diagnostic cmd=%s result=%s\n", commands[step], line);
+            printf("[4G] diagnostic cmd=%s result=%s\n", step_command(step), line);
             diagnostic_errors++;
             if (step == SSL_CERT_LIST) {
                 printf("[4G] TLS diagnostic END errors=%u\n", (unsigned)diagnostic_errors);
@@ -1390,7 +1514,21 @@ static const char *accept_line(void)
         return "ca_read_unexpected";
     }
     if (step >= CLOCK_QUERY && step <= SSL_CERT_LIST) {
-        printf("[4G] diagnostic cmd=%s RX %s\n", commands[step], line);
+        printf("[4G] diagnostic cmd=%s RX %s\n", step_command(step), line);
+#if XC_JOY_DEVICE_AUTH
+        if (step == CLOCK_QUERY && !strncmp(line, "+CCLK:", 6)) {
+            if (modem_clock_line[0] || strlen(line) >= sizeof(modem_clock_line)) {
+                return "network_clock_invalid";
+            }
+            strcpy(modem_clock_line, line);
+            modem_clock_tick = timer_get_ms();
+        } else if (step == TIMEZONE_QUERY && !strncmp(line, "+CTZU:", 6)) {
+            int mode = data_length(line + 6, 2);
+            if (modem_utc_ms || mode < 0 || xc_joy_clock_parse(modem_clock_line, mode, &modem_utc_ms)) {
+                return "network_clock_invalid";
+            }
+        }
+#endif
         if (step == SSL_CERT_LIST) {
             return accept_certificate_entry();
         }
@@ -1434,7 +1572,7 @@ static const char *accept_line(void)
 
 static void modem_tick(void *priv)
 {
-#if XC_JOY_WS_PROVISIONED
+#if XC_JOY_DEVICE_AUTH
     if (app_var.goto_poweroff_flag) {
         /* Soft poweroff releases the modem rail. Stop scheduling further writes. */
         finish_probe("poweroff");
@@ -1478,7 +1616,7 @@ static void modem_tick(void *priv)
             accept_rtcp_digit(c);
             continue;
         }
-        if (http_started && c == ',' && !drop_line && used >= 15 && begin_rtcp()) {
+        if (expect_socket_urc() && c == ',' && !drop_line && used >= 15 && begin_rtcp()) {
             continue;
         }
         // MSSLCERTWR's prompt has no terminating newline.
@@ -1527,6 +1665,11 @@ static void modem_tick(void *priv)
                     err = NULL;
                 }
                 if (err || step == DONE) {
+#if XC_JOY_DEVICE_AUTH
+                    if (!err && step == DONE && start_voice_phase()) {
+                        continue;
+                    }
+#endif
                     finish_probe(err);
                     return;
                 }
@@ -1566,7 +1709,7 @@ static void modem_tick(void *priv)
         return;
     }
     if (step == HTTPS_HEAD) {
-#if XC_JOY_WS_PROVISIONED
+#if XC_JOY_DEVICE_AUTH
         if (ws_tx && !http_error && attempts && http_send_ok && http_send_count) {
             ws_tx->queued -= socket_write_length;
             memmove(ws_tx->data, ws_tx->data + socket_write_length, ws_tx->queued);
@@ -1579,11 +1722,11 @@ static void modem_tick(void *priv)
              * modem send acknowledgement. Wait for both before passing. */
             int awaiting_final_ack = http_complete && attempts && ws_tx->queued == socket_write_length;
             if (http_peer_closed && !awaiting_final_ack) {
-                fail_http("ws_disconnected");
+                fail_http(voice_phase ? "ws_disconnected" : "auth_disconnected");
             } else if (attempts && now - last_send >= 5000u) {
-                fail_http("ws_send_timeout");
+                fail_http(voice_phase ? "ws_send_timeout" : "auth_send_timeout");
             } else if (now - ws_tx->started >= WS_EXCHANGE_TIMEOUT_MS) {
-                fail_http("ws_exchange_timeout");
+                fail_http(voice_phase ? "ws_exchange_timeout" : "auth_exchange_timeout");
             }
         }
 #else
@@ -1596,12 +1739,17 @@ static void modem_tick(void *priv)
         }
 #endif
         if (http_error || complete) {
-#if !XC_JOY_WS_PROVISIONED
+#if !XC_JOY_DEVICE_AUTH
             if (!http_error) {
                 printf("[4G] HTTPS HEAD response status=%u header_bytes=%u\n", http_status, http_header_bytes);
             }
 #endif
             if (http_peer_closed) {
+#if XC_JOY_DEVICE_AUTH
+                if (start_voice_phase()) {
+                    return;
+                }
+#endif
                 step = DONE;
                 finish_probe(NULL);
                 return;
@@ -1611,7 +1759,7 @@ static void modem_tick(void *priv)
         } else if (attempts) {
             return;
         }
-#if XC_JOY_WS_PROVISIONED
+#if XC_JOY_DEVICE_AUTH
         if (step == HTTPS_HEAD) {
             if (!ws_tx->queued) {
                 return;
@@ -1685,7 +1833,7 @@ static void modem_tick(void *priv)
         }
         return;
     }
-    const char *command = step == HTTPS_HEAD ? http_send_command : commands[step];
+    const char *command = step == HTTPS_HEAD ? http_send_command : step_command(step);
     unsigned len = strlen(command);
     if (len + 1 > sizeof(modem_tx)) {
         finish_probe("tx_too_long");
@@ -1706,13 +1854,13 @@ static void modem_tick(void *priv)
     }
     attempts++;
     if (step == HTTPS_HEAD) {
-#if XC_JOY_WS_PROVISIONED
+#if XC_JOY_DEVICE_AUTH
         ws_tx->sent_any = 1;
 #else
         printf("[4G] TX HTTPS HEAD id=1 bytes=%u\n", (unsigned)sizeof(http_request) - 1);
 #endif
     } else {
-        printf("[4G] TX %s try=%u\n", commands[step], (unsigned)attempts);
+        printf("[4G] TX %s try=%u\n", step_command(step), (unsigned)attempts);
     }
     waiting = 1;
     last_send = now;
