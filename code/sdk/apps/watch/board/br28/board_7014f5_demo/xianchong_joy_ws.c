@@ -18,7 +18,7 @@ struct joy_ws {
     unsigned head_used, frame_size, received, message_size;
     unsigned uploaded, last_tx_ms, reply_packets, reply_bytes;
     unsigned char fin, opcode, message_opcode, stage;
-    unsigned char asr_final, tts_done, round_done;
+    unsigned char asr_final, agent_started, tts_done, round_done;
     char round_id[96];
     /* Poll may run halfway through an incoming WebSocket message. */
     unsigned char upload[8 + XC_JOY_QUESTION_PACKET_BYTES];
@@ -338,23 +338,40 @@ static int opus_direction(const cJSON *audio, const char *direction)
            cJSON_IsTrue(binary ? binary : FIELD(audio, "binary"));
 }
 
-static int round_message(const cJSON *type, const cJSON *content)
+static int round_message(const cJSON *type, const cJSON *content, const cJSON *kind)
 {
     const cJSON *round = FIELD(content, "roundId");
-    if (cJSON_IsString(round) && round->valuestring[0]) {
-        const char *id = round->valuestring;
-        if (strlen(id) >= sizeof(ws->round_id) || (ws->round_id[0] && strcmp(ws->round_id, id))) {
+    const char *id = cJSON_IsString(round) ? round->valuestring : "";
+    if (strlen(id) >= sizeof(ws->round_id)) {
+        return fail("round_id");
+    }
+    for (const char *p = id; *p; ++p) {
+        if ((unsigned char)*p < 33 || (unsigned char)*p > 126) {
+            return fail("round_id");
+        }
+    }
+    if (string_eq(kind, "CALL_AGENT_INTERRUPTED")) {
+        /* This notification targets TTS output. It must not claim the ID of the
+         * uploaded question or cancel its input while there is no reply yet. */
+        int other_round = *id && ws->round_id[0] && strcmp(id, ws->round_id);
+        int has_reply = ws->agent_started || ws->reply_packets || ws->tts_done || ws->round_done;
+        int stop = !other_round && has_reply;
+        printf("[JD-WS] RX CALL_AGENT_INTERRUPTED roundId=%s uploaded=%u reply_packets=%u action=%s\n",
+               *id ? id : "none", ws->uploaded, ws->reply_packets, stop ? "abort_reply" : "continue");
+        return stop ? fail("round_interrupted") : 0;
+    }
+    if (*id) {
+        if (ws->round_id[0] && strcmp(ws->round_id, id)) {
             return fail("round_id");
         }
         if (!ws->round_id[0]) {
-            for (const char *p = id; *p; ++p) {
-                if ((unsigned char)*p < 33 || (unsigned char)*p > 126) {
-                    return fail("round_id");
-                }
-            }
             strcpy(ws->round_id, id);
             printf("[JD-WS] roundId=%s\n", id);
         }
+    }
+    if (string_eq(type, "AGENT") || string_eq(kind, "CALL_AGENT_START_EVENT") ||
+        string_eq(kind, "TTS_SENTENCE_START")) {
+        ws->agent_started = 1;
     }
     if (string_eq(type, "ASR") && string_eq(FIELD(content, "textType"), "IS_FINAL")) {
         const cJSON *text = FIELD(content, "text");
@@ -380,15 +397,11 @@ static int round_message(const cJSON *type, const cJSON *content)
     if (!string_eq(type, "EVENT")) {
         return 0;
     }
-    const cJSON *kind = FIELD(content, "eventType");
     if (string_eq(kind, "EMPTY_CONTENT")) {
         return fail("empty_content");
     }
     if (string_eq(kind, "USER_AUDIT_FAIL")) {
         return fail("user_audit_fail");
-    }
-    if (string_eq(kind, "CALL_AGENT_INTERRUPTED")) {
-        return fail("round_interrupted");
     }
     int tts = string_eq(kind, "TTS_COMPLETE");
     int complete = string_eq(kind, "COMPLETE");
@@ -442,7 +455,7 @@ static int event(const cJSON *root)
         return fail("request_id");
     }
     if (!defaults && !updated) {
-        return round_message(type, content);
+        return round_message(type, content, kind);
     }
     const cJSON *data = FIELD(content, "eventData");
     if (!cJSON_IsObject(data) || (defaults && ws->stage != WAIT_DEFAULT) ||
