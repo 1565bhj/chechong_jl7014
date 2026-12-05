@@ -507,6 +507,29 @@ static int round_sequence(const char *id, unsigned *sequence)
     return 0;
 }
 
+/* Compare the spoken reply with subsequent ASR when diagnosing acoustic echo.
+ * Keep each log line short on the shared CPU and preserve UTF-8 boundaries. */
+static void log_tts_subtitle(const cJSON *content)
+{
+    const cJSON *text = FIELD(FIELD(content, "eventData"), "text");
+    if (!cJSON_IsString(text) || !text->valuestring[0]) {
+        return;
+    }
+    const char *src = text->valuestring;
+    char preview[73];
+    unsigned n = 0;
+    while (n < sizeof(preview) - 1 && src[n]) {
+        unsigned char c = src[n];
+        preview[n++] = c < 32 || c == 127 ? ' ' : (char)c;
+    }
+    while (n && ((unsigned char)src[n] & 0xc0) == 0x80) {
+        --n;
+    }
+    preview[n] = '\0';
+    printf("[JD-WS] TTS subtitle round=%u text=%s%s\n", ws->round_index,
+           preview, src[n] ? "..." : "");
+}
+
 static int duplex_round(const cJSON *root, const cJSON *type, const cJSON *content, const cJSON *kind)
 {
     if (string_eq(type, "PONG")) {
@@ -592,6 +615,9 @@ static int duplex_round(const cJSON *root, const cJSON *type, const cJSON *conte
     }
     if (sentence) {
         ws->accept_audio = !ws->tts_done;
+        if (ws->accept_audio) {
+            log_tts_subtitle(content);
+        }
     }
     if (tts && !ws->tts_done) {
         ws->tts_done = 1;
