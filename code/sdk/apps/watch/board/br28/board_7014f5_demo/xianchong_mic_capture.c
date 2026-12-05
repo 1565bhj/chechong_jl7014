@@ -104,11 +104,27 @@ _Static_assert(sizeof(struct export_frame) == 4 && MIC_FRAMES % RT_BLOCK == 0 &&
                RT_BLOCK == XC_RESIDUAL_HOP * 2 && XC_RESIDUAL_DELAY % XC_RESIDUAL_HOP == 0,
                "real-time block and delay alignment");
 
-enum capture_phase { IDLE, SELF_TEST, WARMING, RECORDING, REPORTING, COMPARING_AGC, EXPORTING, ENCODING_OPUS };
+enum capture_phase { IDLE, SELF_TEST, WARMING, RECORDING, REPORTING, COMPARING_AGC, EXPORTING, ENCODING_OPUS, DUPLEX };
 static enum capture_phase phase;
 static u8 opus_capture_done;
 #define VOICE_PACKETS (MIC_FRAMES / XC_OPUS_FRAME)
 #define VOICE_PACKET_BYTES 80u // SDK quality 1, 32 kbit/s CBR, 20 ms per packet.
+#define LIVE_PACKET_SLOTS 64u
+#define LIVE_REF_HOPS (XC_RESIDUAL_DELAY / XC_RESIDUAL_HOP)
+_Static_assert(XC_OPUS_FRAME == 2 * AGC_FRAME && LIVE_REF_HOPS > 0, "live AGC and Opus alignment");
+static struct live_capture {
+    s16 delayed_ref[LIVE_REF_HOPS][XC_RESIDUAL_HOP];
+    unsigned ref_index, warm_hops;
+    s16 ref[AGC_FRAME], v4[AGC_FRAME], pcm[XC_OPUS_FRAME];
+    unsigned agc_used, pcm_used, pcm_read;
+    const struct xc_opus_encoder_ops *encoder;
+    struct xc_opus_encoder_io io;
+    u8 *work;
+    u8 encoded[VOICE_PACKET_BYTES];
+    unsigned packet_bytes;
+    u8 packets[LIVE_PACKET_SLOTS][VOICE_PACKET_BYTES];
+    unsigned produced, consumed, peak;
+} *live;
 _Static_assert(XC_OPUS_FRAME * 1000u == MIC_RATE * XC_VOICE_FRAME_MS &&
                XC_VOICE_PACKET_LIMIT == XC_OPUS_PACKET_LIMIT && MIC_FRAMES % XC_OPUS_FRAME == 0,
                "voice recording and transport Opus format");
@@ -206,9 +222,9 @@ static unsigned captured_frames(void)
 static void mic_input(void *priv, s16 *data, int len)
 {
     spin_lock(&rt_lock);
-    if (!data && !len && rt.received < RT_BLOCKS) {
+    if (!data && !len && (live ? collecting : rt.received < RT_BLOCKS)) {
         rt.error = "adc_preempted";
-    } else if (collecting && rt.received < RT_BLOCKS) {
+    } else if (collecting && (live || rt.received < RT_BLOCKS)) {
         if (!data || len != RT_BLOCK * sizeof(s16)) {
             rt.error = "invalid_adc_block";
         } else {
@@ -247,6 +263,80 @@ static void mic_input(void *priv, s16 *data, int len)
     spin_unlock(&rt_lock);
 }
 
+static u16 live_pcm_in(void *priv, s16 *pcm, u16 count)
+{
+    struct live_capture *s = live;
+    if (count > XC_OPUS_FRAME - s->pcm_read) {
+        return 0;
+    }
+    memcpy(pcm, s->pcm + s->pcm_read, count * sizeof(*pcm));
+    s->pcm_read += count;
+    return count;
+}
+
+static void live_packet_out(void *priv, u8 *packet, u16 bytes)
+{
+    struct live_capture *s = live;
+    if (!packet || s->packet_bytes || bytes != VOICE_PACKET_BYTES) {
+        s->packet_bytes = VOICE_PACKET_BYTES + 1;
+        return;
+    }
+    memcpy(s->encoded, packet, bytes);
+    s->packet_bytes = bytes;
+}
+
+// Only the DSP worker calls the codec. Publish to app_core once the codec
+// has consumed the entire frame and returned a single valid packet.
+static void live_encode_frame(struct live_capture *s)
+{
+    s->pcm_read = s->packet_bytes = 0;
+    u32 result = s->encoder->run(s->work);
+    spin_lock(&rt_lock);
+    unsigned used = s->produced - s->consumed;
+    if (!rt.error) {
+        if (result || s->pcm_read != XC_OPUS_FRAME || s->packet_bytes != VOICE_PACKET_BYTES) {
+            rt.error = "opus_frame";
+        } else if (used == LIVE_PACKET_SLOTS) {
+            rt.error = "opus_queue_full";
+        } else {
+            memcpy(s->packets[s->produced % LIVE_PACKET_SLOTS], s->encoded, VOICE_PACKET_BYTES);
+            s->produced++;
+            s->peak = MAX(s->peak, used + 1);
+        }
+    }
+    spin_unlock(&rt_lock);
+}
+
+static void live_agc_hop(struct live_capture *s, const s16 *v4, const s16 *ref)
+{
+    // V4 emits the hop from 384 samples ago. Hold the corresponding original
+    // PG8 reference for the same time before passing the pair to the AGC.
+    s16 *old_ref = s->delayed_ref[s->ref_index];
+    if (s->warm_hops < LIVE_REF_HOPS) {
+        s->warm_hops++;
+    } else {
+        unsigned pos = 0;
+        while (pos < XC_RESIDUAL_HOP) {
+            unsigned count = MIN(AGC_FRAME - s->agc_used, XC_RESIDUAL_HOP - pos);
+            memcpy(s->ref + s->agc_used, old_ref + pos, count * sizeof(s16));
+            memcpy(s->v4 + s->agc_used, v4 + pos, count * sizeof(s16));
+            pos += count;
+            s->agc_used += count;
+            if (s->agc_used == AGC_FRAME) {
+                agc_adv_Process(agc_state, s->ref, s->v4, s->pcm + s->pcm_used, AGC_FRAME);
+                s->agc_used = 0;
+                s->pcm_used += AGC_FRAME;
+                if (s->pcm_used == XC_OPUS_FRAME) {
+                    live_encode_frame(s);
+                    s->pcm_used = 0;
+                }
+            }
+        }
+    }
+    memcpy(old_ref, ref, XC_RESIDUAL_HOP * sizeof(*ref));
+    s->ref_index = (s->ref_index + 1) % LIVE_REF_HOPS;
+}
+
 static u32 residual_hop(u32 start, const s16 *linear, const s16 *reference)
 {
     u32 begin = xc_rt_clock_us();
@@ -260,7 +350,9 @@ static u32 residual_hop(u32 start, const s16 *linear, const s16 *reference)
     } else {
         rt.flush_hops++;
     }
-    if (start >= XC_RESIDUAL_DELAY) {
+    if (live) {
+        live_agc_hop(live, far_input, reference);
+    } else if (start >= XC_RESIDUAL_DELAY) {
         struct export_frame *aligned = samples + (start - XC_RESIDUAL_DELAY);
         for (unsigned i = 0; i < XC_RESIDUAL_HOP; i++) {
             rt.changed += aligned[i].v4 != far_input[i];
@@ -277,9 +369,12 @@ static int process_block(const struct adc_block *input, unsigned start, struct p
     u32 ref_power = 0;
     for (unsigned i = 0; i < RT_BLOCK; i++) {
         // V4 replaces the raw MIC here once its delayed hop is ready.
-        samples[start + i].v4 = near_input[i] = input->pair[2 * i];
+        near_input[i] = input->pair[2 * i];
         int ref = input->pair[2 * i + 1];
-        samples[start + i].pg8 = ref;
+        if (samples) {
+            samples[start + i].v4 = near_input[i];
+            samples[start + i].pg8 = ref;
+        }
         if (ref_power < gate_power) {
             ref_power += ref * ref;
         }
@@ -361,7 +456,7 @@ static void capture_worker(void *priv)
         rt.block_over_budget += cost > BLOCK_US;
         rt.response_max_us = MAX(rt.response_max_us, response);
         rt.deadline_misses += response > BLOCK_US;
-        int flush = rt.completed == RT_BLOCKS && !stopping && !rt.error;
+        int flush = !live && rt.completed == RT_BLOCKS && !stopping && !rt.error;
         spin_unlock(&rt_lock);
         if (flush) {
             for (u32 tail = 0; tail < XC_RESIDUAL_DELAY; tail += XC_RESIDUAL_HOP) {
@@ -483,6 +578,135 @@ static void stop_cpu_clock(void)
         cpu_clock_active = 0;
         printf("[RT] CLOCK_END id=%u restored_hz=%u\n", capture_id, after_hz);
     }
+}
+
+static int start_live_encoder(struct live_capture *s)
+{
+    s->encoder = get_opus_enc_ops();
+    if (!s->encoder || !s->encoder->need_buf || !s->encoder->open || !s->encoder->run) {
+        return -1;
+    }
+    u32 bytes = s->encoder->need_buf(XC_OPUS_RATE);
+    s->work = bytes ? zalloc(bytes) : NULL;
+    if (!s->work) {
+        return -1;
+    }
+    s->io.priv = s;
+    s->io.input = live_pcm_in;
+    s->io.output = live_packet_out;
+    return s->encoder->open(s->work, &s->io, 1, XC_OPUS_RATE) ? -1 : 0;
+}
+
+// The fixed-window tests and the duplex stream use the same ADC, AEC
+// reference gain and V4. Allocate only the recording buffers each one uses.
+static const char *open_capture_input(void)
+{
+    fifo = malloc(RT_FIFO_BLOCKS * sizeof(*fifo));
+    residual_state = malloc(xc_residual_bytes());
+    if (!fifo || !residual_state) {
+        return "no_ram";
+    }
+    xc_residual_init(residual_state);
+    if (xianchong_aec_open()) {
+        return "aec_open";
+    }
+    aec_acquired = 1;
+    if (xc_rt_clock_start()) {
+        return "rt_clock";
+    }
+    if (prepare_worker()) {
+        return "worker_create";
+    }
+    output.handler = mic_input;
+    if (xianchong_adc_pair_open(&output, MIC_RATE, MIC_GAIN, REF_GAIN)) {
+        return "adc_open";
+    }
+    adc_open = 1;
+    return NULL;
+}
+
+int xc_duplex_mic_active(void)
+{
+    return phase == DUPLEX;
+}
+
+void xc_duplex_mic_stop(void)
+{
+    if (phase != DUPLEX) {
+        return;
+    }
+    stop_processing();
+    stop_cpu_clock();
+    if (live) {
+        printf("[JD-MIC] LIVE_END in=%u out=%u adc_dropped=%u adc_peak=%u opus_peak=%u reason=%s\n",
+               live->produced, live->consumed, rt.dropped, rt.peak_pending, live->peak,
+               rt.error ? rt.error : "stop");
+        free(live->work);
+        free(live);
+        live = NULL;
+    }
+    free(agc_state);
+    agc_state = NULL;
+    phase = IDLE;
+}
+
+int xc_duplex_mic_start(void)
+{
+    if (phase != IDLE || voice.state != VOICE_IDLE || shutting_down || app_var.goto_poweroff_flag ||
+        bt_audio_is_running() || tone_get_status() || xianchong_opus_play_busy()) {
+        return -1;
+    }
+    phase = DUPLEX;
+    capture_id++;
+    memset(&rt, 0, sizeof(rt));
+    live = zalloc(sizeof(*live));
+    int size = agc_adv_QueryBufferSize(&agc_params);
+    agc_state = size > 0 ? malloc(size) : NULL;
+    const char *error = NULL;
+    if (!live || !agc_state) {
+        error = "no_ram";
+    } else if (start_live_encoder(live)) {
+        error = "opus_open";
+    } else {
+        agc_adv_Init(agc_state, &agc_params);
+        error = open_capture_input();
+        if (!error && start_cpu_clock()) {
+            error = "cpu_clock";
+        }
+    }
+    if (error) {
+        printf("[JD-MIC] LIVE_FAIL reason=%s\n", error);
+        xc_duplex_mic_stop();
+        return -1;
+    }
+    spin_lock(&rt_lock);
+    started_at = timer_get_ms();
+    collecting = 1;
+    spin_unlock(&rt_lock);
+    printf("[JD-MIC] LIVE_START rate=%u frame_ms=%u packet_bytes=%u\n",
+           MIC_RATE, XC_VOICE_FRAME_MS, VOICE_PACKET_BYTES);
+    return 0;
+}
+
+int xc_duplex_mic_packet(u8 *dst, unsigned capacity)
+{
+    if (!dst || capacity < VOICE_PACKET_BYTES || !xc_duplex_mic_active()) {
+        return -1;
+    }
+    spin_lock(&rt_lock);
+    if (!rt.error && timer_get_ms() - (rt.received ? rt.last_ms : started_at) > 1000u) {
+        rt.error = "adc_timeout";
+    }
+    int result = 0;
+    if (rt.error) {
+        result = -1;
+    } else if (live->consumed != live->produced) {
+        memcpy(dst, live->packets[live->consumed % LIVE_PACKET_SLOTS], VOICE_PACKET_BYTES);
+        live->consumed++;
+        result = VOICE_PACKET_BYTES;
+    }
+    spin_unlock(&rt_lock);
+    return result;
 }
 
 static void stop_recording(void)
@@ -935,33 +1159,16 @@ static void capture_request(int for_dialogue)
     tone_request_frame = tone_end_frame = 0;
     tone_interrupted = 0;
     samples = malloc(MIC_FRAMES * sizeof(*samples));
-    fifo = malloc(RT_FIFO_BLOCKS * sizeof(*fifo));
-    residual_state = malloc(xc_residual_bytes());
     slow_blocks = for_dialogue ? NULL : malloc(RT_BLOCKS * sizeof(*slow_blocks));
-    if (!samples || !fifo || !residual_state || (!for_dialogue && !slow_blocks)) {
+    if (!samples || (!for_dialogue && !slow_blocks)) {
         abort_capture("no_ram");
         return;
     }
-    xc_residual_init(residual_state);
-    if (xianchong_aec_open()) {
-        abort_capture("aec_open");
+    const char *error = open_capture_input();
+    if (error) {
+        abort_capture(error);
         return;
     }
-    aec_acquired = 1;
-    if (xc_rt_clock_start()) {
-        abort_capture("rt_clock");
-        return;
-    }
-    if (prepare_worker()) {
-        abort_capture("worker_create");
-        return;
-    }
-    output.handler = mic_input;
-    if (xianchong_adc_pair_open(&output, MIC_RATE, MIC_GAIN, REF_GAIN)) {
-        abort_capture("adc_open");
-        return;
-    }
-    adc_open = 1;
     started_at = timer_get_ms();
     timer_id = sys_timer_add(NULL, capture_tick, MIC_TICK_MS);
     if (!timer_id) {
@@ -1032,7 +1239,9 @@ void xianchong_mic_capture_shutdown(void)
 {
     shutting_down = 1;
     xianchong_opus_play_stop();
-    if (phase != IDLE) {
+    if (phase == DUPLEX) {
+        xc_duplex_mic_stop();
+    } else if (phase != IDLE) {
         abort_capture("shutdown");
     }
     discard_voice();

@@ -12,4 +12,11 @@ unsigned xc_voice_packets(void);
 unsigned xc_voice_packet(unsigned index, const unsigned char **data);
 void xc_voice_release(void);
 
+// app_core owns the live stream. Pull one complete 20 ms, 32 kbit/s raw Opus
+// packet. Returns 80 bytes, zero while waiting, or a negative value on error.
+int xc_duplex_mic_start(void);
+int xc_duplex_mic_active(void);
+int xc_duplex_mic_packet(unsigned char *dst, unsigned capacity);
+void xc_duplex_mic_stop(void);
+
 #endif
