@@ -1164,6 +1164,11 @@ static void fail_http(const char *reason)
 {
     if (!http_error) {
         http_error = reason;
+#if XC_JOY_LIVE_MIC
+        if (voice_phase) {
+            xc_reply_abort();
+        }
+#endif
     }
 }
 
