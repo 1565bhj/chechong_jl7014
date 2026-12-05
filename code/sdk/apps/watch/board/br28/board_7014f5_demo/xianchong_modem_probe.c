@@ -20,7 +20,11 @@
 // U3 main UART0 is on the 1.8 V side of Q1/Q8. JL UART0 and UART2
 // are already used by the log and the wake-word chip respectively.
 enum {
-    SYNC, MODEL, REVISION, SIM_QUERY, REG_QUERY, SIGNAL_QUERY,
+    SYNC,
+#if XC_JOY_DUPLEX
+    ECHO_OFF,
+#endif
+    MODEL, REVISION, SIM_QUERY, REG_QUERY, SIGNAL_QUERY,
     ATTACH_QUERY, CONTEXT_QUERY, ACTIVE_QUERY, ADDRESS_QUERY, DNS_QUERY,
     DNS_WS_QUERY, TCP_OPEN, TCP_CLOSE, CLOCK_QUERY, TIMEZONE_QUERY, SSL_CAPABILITIES,
     SSL_AUTH, SSL_CERT, SSL_VERSION, SSL_IGNORESTAMP, SSL_IGNOREVERIFY, SSL_SNI,
@@ -97,11 +101,18 @@ static const char *const native_formats[] = {
     "AT+MHTTPREQUEST=%d,5,1,\"/\"", "AT+MHTTPTERM=%d", "AT+MHTTPDEL=%d"
 };
 static const char http_request[] = "HEAD / HTTP/1.1\r\nHost: ws.joyinside.com\r\nConnection: close\r\n\r\n";
-/* One masked 240-byte question packet needs 248 bytes on the WebSocket. */
-enum { CONTROL_WRITE_MAX = 96, SOCKET_WRITE_MAX = XC_JOY_DEVICE_AUTH ? 256 : CONTROL_WRITE_MAX };
+/* Six independent 80-byte Opus messages with masks occupy 516 bytes. */
+enum {
+    CONTROL_WRITE_MAX = 96,
+    SOCKET_WRITE_MAX = XC_JOY_DUPLEX ? 544 : (XC_JOY_DEVICE_AUTH ? 256 : CONTROL_WRITE_MAX),
+};
 static char http_send_command[32 + 2 * SOCKET_WRITE_MAX];
 static const char *const commands[] = {
-    "AT", "AT+CGMM", "AT+CGMR", "AT+CPIN?", "AT+CEREG?", "AT+CSQ",
+    "AT",
+#if XC_JOY_DUPLEX
+    "ATE0", /* Echoed TX hex would consume the RX bandwidth needed by TTS. */
+#endif
+    "AT+CGMM", "AT+CGMR", "AT+CPIN?", "AT+CEREG?", "AT+CSQ",
     "AT+CGATT?", "AT+CGDCONT?", "AT+CGACT?", "AT+CGPADDR",
     "AT+MDNSGIP=\"joyinside.com\",1",
     "AT+MDNSGIP=\"ws.joyinside.com\",1",
@@ -177,7 +188,9 @@ struct ws_transport {
     unsigned queued;
     u32 started;
     u8 sent_any;
-#if XC_JOY_LIVE_MIC
+#if XC_JOY_DUPLEX
+    u8 mic_started;
+#elif XC_JOY_LIVE_MIC
     u8 waiting_for_reply;
 #endif
     u8 data[WS_QUEUE_BYTES];
@@ -197,6 +210,8 @@ static u8 pb4_intervals;
 enum { DIALOG_OFF, DIALOG_IDLE, DIALOG_CAPTURE, DIALOG_NETWORK, DIALOG_PLAYBACK };
 static u8 dialog_state;
 
+static void begin_mic_network(void);
+
 static void dialog_ready(void)
 {
     dialog_state = DIALOG_IDLE;
@@ -209,16 +224,19 @@ void xianchong_dialog_wake(void)
         puts("[JD-MIC] wake ignored: busy\n");
         return;
     }
+#if XC_JOY_DUPLEX
+    begin_mic_network();
+#else
     if (xc_voice_record() < 0) {
         puts("[JD-MIC] capture start failed\n");
         dialog_ready();
         return;
     }
     dialog_state = DIALOG_CAPTURE;
+#endif
 }
 
-/* No sockets are open while recording. Each new round rechecks registration,
- * modem time, CA and socket configuration before signing a fresh request. */
+/* Check registration, time and trust before signing for the new connection. */
 static void begin_mic_network(void)
 {
     step = SYNC;
@@ -244,7 +262,11 @@ static void begin_mic_network(void)
     native_result = "inconclusive";
     native_cleanup = "not_created";
     dialog_state = DIALOG_NETWORK;
+#if XC_JOY_DUPLEX
+    puts("[JD-DUPLEX] CONNECTING wait for LISTENING\n");
+#else
     printf("[JD-MIC] NETWORK source=live_mic packets=%u\n", xc_voice_packets());
+#endif
 }
 #endif
 
@@ -332,9 +354,11 @@ static void finish_probe(const char *reason)
         int passed = voice_phase && !reason && !http_error && http_complete && ws_tx && !ws_tx->queued;
         printf("[WSS] END outcome=%s close=%s reason=%s\n", passed ? "pass" : "fail",
                http_close, reason ? reason : http_error ? http_error : "none");
+#if !XC_JOY_DUPLEX
         if (passed && xc_reply_play() < 0) {
             puts("[JD-ROUND] playback_start_failed\n");
         }
+#endif
 #else
         int passed = !reason && !http_error && http_complete && http_send_ok && http_send_count;
         if (http_error) {
@@ -349,7 +373,12 @@ static void finish_probe(const char *reason)
                native_result, native_status, native_err, native_cleanup);
     }
 #if XC_JOY_DEVICE_AUTH
+#if XC_JOY_DUPLEX
+    xc_duplex_mic_stop();
+    xc_reply_interrupt();
+#else
     xc_reply_abort(); /* Drops unplayed packets. Playback owns a successful round. */
+#endif
     /* The queue also lives between the two TLS connections. */
     xc_ws_free();
     xc_auth_free();
@@ -365,7 +394,9 @@ static void finish_probe(const char *reason)
     }
 #endif
 #if XC_JOY_LIVE_MIC
+#if !XC_JOY_DUPLEX
     xc_voice_release();
+#endif
     if (app_var.goto_poweroff_flag) {
         dialog_state = DIALOG_OFF;
     } else if (xianchong_opus_play_busy()) {
@@ -836,7 +867,7 @@ static const char *complete_async_result(void)
         return NULL;
     }
     if (async_result == ASYNC_FAILURE) {
-        if (step == TLS_OPEN && tls_socket() == 1 && tls_open_code == 559) {
+        if (!XC_JOY_DUPLEX && step == TLS_OPEN && tls_socket() == 1 && tls_open_code == 559) {
             puts("[4G] Native HTTPS BEGIN socket=559 host=ws.joyinside.com context=1\n");
             native_started = 1;
             set_native_step(TLS_559_STATE);
@@ -882,7 +913,11 @@ static const char *complete_async_result(void)
                  * of that interval at 115200. Read its acknowledgements
                  * promptly while keeping the WS audio pacer in control. */
                 sys_timer_modify(probe_timer, VOICE_SOCKET_POLL_MS);
+#if XC_JOY_DUPLEX
+                int result = xc_ws_start_duplex(XC_JOY_BOT_ID, xc_auth_token(), queue_ws_write);
+#else
                 int result = xc_ws_start_mic(XC_JOY_BOT_ID, xc_auth_token(), queue_ws_write);
+#endif
 #else
                 int result = xc_ws_start(XC_JOY_BOT_ID, xc_auth_token(), queue_ws_write);
 #endif
@@ -1080,6 +1115,12 @@ static const char *complete_command(void)
             step = ca_exists ? CA_READ : CA_WRITE;
             return NULL;
         }
+#if XC_JOY_DUPLEX
+        if (step == TIMEZONE_QUERY) {
+            step = SSL_CERT_LIST;
+            return NULL;
+        }
+#endif
         step++;
         return NULL;
     }
@@ -1090,6 +1131,9 @@ static const char *complete_command(void)
         return complete_async_result();
     }
     if (step != SYNC && !got_payload &&
+#if XC_JOY_DUPLEX
+        step != ECHO_OFF &&
+#endif
         step != CONTEXT_QUERY && step != ACTIVE_QUERY && step != ADDRESS_QUERY) {
         return step <= REVISION ? "missing_identity" : "missing_query_result";
     }
@@ -1126,6 +1170,12 @@ static const char *complete_command(void)
         if (!cid1_has_address) {
             return "cid1_no_active_ip";
         }
+#if XC_JOY_DUPLEX
+        /* MIPOPEN resolves the signed API and voice hostnames itself. */
+        step = CLOCK_QUERY;
+        attempts = 0;
+        return NULL;
+#endif
     }
     if (step == REVISION) {
         puts("[4G] PASS AT model revision\n");
@@ -1166,7 +1216,12 @@ static void fail_http(const char *reason)
         http_error = reason;
 #if XC_JOY_LIVE_MIC
         if (voice_phase) {
+#if XC_JOY_DUPLEX
+            xc_duplex_mic_stop();
+            xc_reply_interrupt();
+#else
             xc_reply_abort();
+#endif
         }
 #endif
     }
@@ -1685,9 +1740,15 @@ static void modem_tick(void *priv)
         rx_overflow = 0;
         if (app_var.goto_poweroff_flag) {
             dialog_state = DIALOG_OFF;
+#if XC_JOY_DUPLEX
+            xc_duplex_mic_stop();
+            xc_reply_interrupt();
+#else
             xc_voice_release();
+#endif
             sys_timer_del(probe_timer);
             uart_deinit(UART_NUM_1);
+#if !XC_JOY_DUPLEX
         } else if (dialog_state == DIALOG_CAPTURE) {
             int ready = xc_voice_ready();
             if (ready > 0) {
@@ -1697,6 +1758,7 @@ static void modem_tick(void *priv)
                 xc_voice_release();
                 dialog_ready();
             }
+#endif
         } else if (dialog_state == DIALOG_PLAYBACK && !xianchong_opus_play_busy()) {
             dialog_ready();
         }
@@ -1850,12 +1912,27 @@ static void modem_tick(void *priv)
             memset(ws_tx->data + ws_tx->queued, 0, socket_write_length);
             attempts = waiting = http_send_ok = http_send_count = 0;
         }
+#if XC_JOY_DUPLEX
+        if (voice_phase && ws_tx && !ws_tx->mic_started && !http_error && !http_peer_closed &&
+            xc_ws_duplex_ready()) {
+            if (xc_duplex_mic_start() < 0) {
+                fail_http("duplex_mic_start");
+            } else {
+                ws_tx->mic_started = 1;
+                puts("[JD-DUPLEX] LISTENING speak now\n");
+            }
+        }
+#endif
         if (voice_phase && ws_tx && !http_complete && !http_error && !http_peer_closed &&
             !ws_tx->queued && xc_ws_poll(now) < 0) {
             fail_http(xc_ws_error());
         }
         u32 exchange_timeout = WS_EXCHANGE_TIMEOUT_MS;
-#if XC_JOY_LIVE_MIC
+#if XC_JOY_DUPLEX
+        if (ws_tx && ws_tx->mic_started) {
+            exchange_timeout = 0; /* An active session uses the WS peer heartbeat. */
+        }
+#elif XC_JOY_LIVE_MIC
         if (voice_phase && ws_tx && !ws_tx->waiting_for_reply) {
             /* Every MIPSEND waits for two UART acknowledgements. A slow
              * upload must leave the server a full window to answer. */
@@ -1876,7 +1953,7 @@ static void modem_tick(void *priv)
                 fail_http(voice_phase ? "ws_disconnected" : "auth_disconnected");
             } else if (attempts && now - last_send >= 5000u) {
                 fail_http(voice_phase ? "ws_send_timeout" : "auth_send_timeout");
-            } else if (now - ws_tx->started >= exchange_timeout) {
+            } else if (exchange_timeout && now - ws_tx->started >= exchange_timeout) {
                 fail_http(voice_phase ? "ws_exchange_timeout" : "auth_exchange_timeout");
             }
         }
@@ -1905,6 +1982,14 @@ static void modem_tick(void *priv)
                 finish_probe(NULL);
                 return;
             }
+#if XC_JOY_DUPLEX
+            /* A downlink error can arrive in the middle of a long uplink
+             * DMA write. Let UART finish that AT line before sending CLOSE. */
+            if (attempts && uart_is_send_complete(UART_NUM_1) != 1 &&
+                now - last_send < 5000u) {
+                return;
+            }
+#endif
             step = TLS_CLOSE;
             waiting = attempts = async_command_ok = async_result = 0;
         } else if (attempts) {

@@ -28,4 +28,12 @@ typedef char xc_joy_require_credentials[
 #error "Live microphone dialogue requires JoyInside device credentials"
 #endif
 
+/* Set to 0 to keep the six-second, manually ended microphone test. */
+#ifndef XC_JOY_DUPLEX
+#define XC_JOY_DUPLEX XC_JOY_LIVE_MIC
+#endif
+#if XC_JOY_DUPLEX && !XC_JOY_LIVE_MIC
+#error "Duplex dialogue requires a live microphone"
+#endif
+
 #endif
