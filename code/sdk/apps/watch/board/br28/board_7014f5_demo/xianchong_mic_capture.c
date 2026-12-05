@@ -47,6 +47,7 @@ static enum test_case scenario = NEAR_ONLY;
 #define RT_BLOCK       XIANCHONG_AEC_FRAME_SAMPLES
 #define RT_BLOCKS      (MIC_FRAMES / RT_BLOCK)
 #define RT_FIFO_BLOCKS 4u
+#define LIVE_FIFO_BLOCKS 16u
 #define BLOCK_US       (RT_BLOCK * 1000000u / MIC_RATE)
 #define HOP_US         (XC_RESIDUAL_HOP * 1000000u / MIC_RATE)
 
@@ -144,6 +145,7 @@ static struct xc_rt_playback_stats playback;
 static struct export_frame *samples;
 static void *residual_state;
 static struct adc_block *fifo;
+static unsigned fifo_capacity;
 static struct slow_block *slow_blocks;
 static unsigned slow_cursor;
 static const char *report_error;
@@ -180,6 +182,7 @@ static u8 worker_created, session_active, stopping, collecting;
 static struct {
     unsigned received, queued, completed, dropped, peak_pending;
     u32 first_us, last_us, first_ms, last_ms, max_adc_gap_us, long_gaps;
+    u32 last_queued_ms;
     u32 block_total_us, block_max_us, block_over_budget;
     u32 response_max_us, deadline_misses, slow_count;
     u32 hop_total_us, hop_max_us, hop_over_budget, live_hops, flush_hops;
@@ -241,16 +244,22 @@ static void mic_input(void *priv, s16 *data, int len)
             rt.last_ms = timer_get_ms();
             rt.received++;
             unsigned pending = rt.queued - rt.completed;
-            if (rt.error || pending == RT_FIFO_BLOCKS) {
+            if (rt.error || pending == fifo_capacity) {
+                // The worker may own the oldest slot. On a live overrun drop
+                // only this incoming mic/reference pair and resume on the next
+                // free slot. Fixed recordings require every original sample.
                 rt.dropped++;
-                if (!rt.error) {
+                if (!rt.error && !live) {
                     rt.error = "fifo_overflow";
+                } else if (!rt.error && rt.last_ms - rt.last_queued_ms > 1000u) {
+                    rt.error = "adc_worker_stalled";
                 }
             } else {
-                struct adc_block *slot = &fifo[rt.queued % RT_FIFO_BLOCKS];
+                struct adc_block *slot = &fifo[rt.queued % fifo_capacity];
                 memcpy(slot->pair, data, sizeof(slot->pair));
                 slot->arrival_us = now;
                 rt.queued++;
+                rt.last_queued_ms = rt.last_ms;
                 rt.peak_pending = MAX(rt.peak_pending, pending + 1);
                 spin_unlock(&rt_lock);
                 if (!pending) {
@@ -422,7 +431,7 @@ static void capture_worker(void *priv)
             continue;
         }
         unsigned index = rt.completed;
-        const struct adc_block *input = &fifo[index % RT_FIFO_BLOCKS];
+        const struct adc_block *input = &fifo[index % fifo_capacity];
         spin_unlock(&rt_lock);
         wait = 0;
 
@@ -601,7 +610,8 @@ static int start_live_encoder(struct live_capture *s)
 // reference gain and V4. Allocate only the recording buffers each one uses.
 static const char *open_capture_input(void)
 {
-    fifo = malloc(RT_FIFO_BLOCKS * sizeof(*fifo));
+    fifo_capacity = live ? LIVE_FIFO_BLOCKS : RT_FIFO_BLOCKS;
+    fifo = malloc(fifo_capacity * sizeof(*fifo));
     residual_state = malloc(xc_residual_bytes());
     if (!fifo || !residual_state) {
         return "no_ram";
