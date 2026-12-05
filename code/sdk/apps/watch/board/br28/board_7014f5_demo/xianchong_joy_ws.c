@@ -5,13 +5,16 @@
 #include "mbedtls/base64.h"
 #include "mbedtls/sha1.h"
 #include "cJSON.h"
+#include "xianchong_joy_config.h"
 #include "xianchong_joy_ws.h"
 #include "xianchong_joy_question.h"
 #include "xianchong_opus_play.h"
 #include "xianchong_voice_input.h"
 
 enum { WAIT_HTTP, WAIT_DEFAULT, WAIT_UPDATE, UPLOAD, WAIT_REPLY, COMPLETE };
+enum { FIXED_QUESTION, RECORDED_MIC, DUPLEX_MIC };
 enum { MESSAGE_MAX = 4096, REQUEST_MAX = 3072, CONTROL_MAX = 125, PING_INTERVAL_MS = 30000 };
+enum { DUPLEX_OPUS_BYTES = 80, DUPLEX_FRAME_BYTES = 6 + DUPLEX_OPUS_BYTES, DUPLEX_BATCH = 6 };
 _Static_assert(sizeof(xc_joy_question[0]) <= XC_VOICE_PACKET_LIMIT, "fixed Opus packet exceeds upload buffer");
 struct joy_ws {
     int (*send)(const unsigned char *, unsigned);
@@ -21,10 +24,15 @@ struct joy_ws {
     unsigned packet_count, frame_ms, uploaded, uploaded_bytes, last_tx_ms;
     unsigned reply_packets, reply_bytes;
     unsigned char fin, opcode, message_opcode, stage;
-    unsigned char live_mic, asr_final, agent_started, tts_done, round_done;
+    unsigned char source, asr_final, agent_started, tts_done, round_done;
+#if XC_JOY_DUPLEX
+    unsigned round_index, playback_index, heartbeat_ms;
+    double round_start_ms, playback_start_ms;
+    unsigned char has_playback, accept_audio, interrupted, clock_started, awaiting_pong;
+#endif
     char round_id[96];
     /* Poll may run halfway through an incoming WebSocket message. */
-    unsigned char upload[8 + XC_VOICE_PACKET_LIMIT];
+    unsigned char upload[DUPLEX_BATCH * DUPLEX_FRAME_BYTES]; /* also holds one manual-mode frame */
     char message[MESSAGE_MAX + 1];
 };
 static struct joy_ws *ws;
@@ -44,6 +52,11 @@ const char *xc_ws_error(void)
 int xc_ws_question_finished(void)
 {
     return ws && !failure && ws->stage >= WAIT_REPLY;
+}
+
+int xc_ws_duplex_ready(void)
+{
+    return ws && !failure && ws->source == DUPLEX_MIC && ws->stage == UPLOAD;
 }
 
 void xc_ws_free(void)
@@ -127,10 +140,11 @@ static int make_request(const char *bot, const char *token)
         return fail("handshake_key");
     }
     int len = snprintf(ws->message, REQUEST_MAX,
-        "GET /soulmate/voiceChat/v1?botId=%s&sessionId=%s_%s&requestId=%s&uid=%s&needManualCall=true HTTP/1.1\r\n"
+        "GET /soulmate/voiceChat/v1?botId=%s&sessionId=%s_%s&requestId=%s&uid=%s%s HTTP/1.1\r\n"
         "Host: ws.joyinside.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
         "Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\nAuthorization: Bearer %s\r\n\r\n",
-        escaped_bot, escaped_bot, session, ws->request_id, user, key, token);
+        escaped_bot, escaped_bot, session, ws->request_id, user,
+        ws->source == DUPLEX_MIC ? "" : "&needManualCall=true", key, token);
     if (len <= 0 || len >= REQUEST_MAX) {
         memset(ws->message, 0, REQUEST_MAX);
         return fail("request_size");
@@ -141,7 +155,7 @@ static int make_request(const char *bot, const char *token)
 }
 
 static int start(const char *bot_id, const char *token, int (*queue_tx)(const unsigned char *, unsigned),
-                 int live_mic)
+                 int source)
 {
     xc_ws_free();
     failure = NULL;
@@ -153,24 +167,33 @@ static int start(const char *bot_id, const char *token, int (*queue_tx)(const un
         return fail("tx_callback");
     }
     ws->send = queue_tx;
-    ws->live_mic = live_mic;
-    ws->packet_count = live_mic ? xc_voice_packets() : XC_JOY_QUESTION_PACKETS;
-    ws->frame_ms = live_mic ? XC_VOICE_FRAME_MS : XC_JOY_QUESTION_FRAME_MS;
-    if (!ws->packet_count) {
-        return fail("mic_empty");
+    ws->source = source;
+    if (source != DUPLEX_MIC) {
+        ws->packet_count = source == RECORDED_MIC ? xc_voice_packets() : XC_JOY_QUESTION_PACKETS;
+        ws->frame_ms = source == RECORDED_MIC ? XC_VOICE_FRAME_MS : XC_JOY_QUESTION_FRAME_MS;
+        if (!ws->packet_count) {
+            return fail("mic_empty");
+        }
     }
     return make_request(bot_id, token);
 }
 
 int xc_ws_start(const char *bot_id, const char *token, int (*queue_tx)(const unsigned char *, unsigned))
 {
-    return start(bot_id, token, queue_tx, 0);
+    return start(bot_id, token, queue_tx, FIXED_QUESTION);
 }
 
 int xc_ws_start_mic(const char *bot_id, const char *token, int (*queue_tx)(const unsigned char *, unsigned))
 {
-    return start(bot_id, token, queue_tx, 1);
+    return start(bot_id, token, queue_tx, RECORDED_MIC);
 }
+
+#if XC_JOY_DUPLEX
+int xc_ws_start_duplex(const char *bot_id, const char *token, int (*queue_tx)(const unsigned char *, unsigned))
+{
+    return start(bot_id, token, queue_tx, DUPLEX_MIC);
+}
+#endif
 
 static int ascii_equal(const char *s, unsigned len, const char *lower)
 {
@@ -267,7 +290,15 @@ static int accept_http(void)
     return 0;
 }
 
-/* Put payload first at byte 8 so text and control frames share one mask writer. */
+/* Mask follows the short/extended length. Payload immediately follows the mask. */
+static void mask_payload(unsigned char *mask, unsigned size)
+{
+    get_random_number(mask, 4);
+    for (unsigned i = 0; i < size; ++i) {
+        mask[4 + i] ^= mask[i & 3];
+    }
+}
+
 static int send_frame(unsigned opcode, unsigned char *buf, unsigned size)
 {
     unsigned start = size < 126 ? 2 : 0;
@@ -280,10 +311,7 @@ static int send_frame(unsigned opcode, unsigned char *buf, unsigned size)
         h[2] = size >> 8;
         h[3] = size;
     }
-    get_random_number(buf + 4, 4);
-    for (unsigned i = 0; i < size; ++i) {
-        buf[8 + i] ^= buf[4 + (i & 3)];
-    }
+    mask_payload(buf + 4, size);
     return ws->send(h, 8 + size - start) ? fail("tx_queue") : 0;
 }
 
@@ -303,11 +331,79 @@ static int send_update(void)
     return send_frame(1, buf, n);
 }
 
+static int send_question_event(int ping)
+{
+    char mid[37];
+    uuid_v4(mid);
+    const char *format = ping ? "{\"mid\":\"%s\",\"contentType\":\"PING\"}" :
+        "{\"mid\":\"%s\",\"contentType\":\"EVENT\",\"content\":{\"eventType\":\"CLIENT_AUDIO_FINISH\"}}";
+    int n = snprintf((char *)ws->upload + 8, sizeof(ws->upload) - 8, format, mid);
+    if (n <= 0 || (unsigned)n >= sizeof(ws->upload) - 8) {
+        return fail("event_size");
+    }
+    return send_frame(1, ws->upload, n);
+}
+
+#if XC_JOY_DUPLEX
+/* A 115200 baud modem write normally carries three complete WebSocket messages.
+ * Catch up with up to six after a heartbeat or a slow modem acknowledgment.
+ * The remote peer receives one independently masked 20 ms Opus packet per frame. */
+static int poll_duplex(unsigned now_ms)
+{
+    _Static_assert(8 + XC_VOICE_PACKET_LIMIT <= sizeof(ws->upload), "manual upload buffer too small");
+    if (!ws->clock_started) {
+        ws->heartbeat_ms = ws->last_tx_ms = now_ms;
+        ws->clock_started = 1;
+    }
+    if (now_ms - ws->heartbeat_ms >= PING_INTERVAL_MS) {
+        if (ws->awaiting_pong) {
+            return fail("heartbeat_timeout");
+        }
+        if (send_question_event(1)) {
+            return -1;
+        }
+        ws->awaiting_pong = 1;
+        ws->heartbeat_ms = now_ms;
+        return 0;
+    }
+    if (now_ms - ws->last_tx_ms < 3 * XC_VOICE_FRAME_MS) {
+        return 0;
+    }
+    unsigned count = 0;
+    for (; count < DUPLEX_BATCH; ++count) {
+        unsigned char *frame = ws->upload + count * DUPLEX_FRAME_BYTES;
+        int bytes = xc_duplex_mic_packet(frame + 6, DUPLEX_OPUS_BYTES);
+        if (!bytes) {
+            break;
+        }
+        if (bytes != DUPLEX_OPUS_BYTES) {
+            return fail("duplex_mic_packet");
+        }
+        frame[0] = 0x82;
+        frame[1] = 0x80 | DUPLEX_OPUS_BYTES;
+        mask_payload(frame + 2, DUPLEX_OPUS_BYTES);
+    }
+    if (count) {
+        if (ws->send(ws->upload, count * DUPLEX_FRAME_BYTES)) {
+            return fail("tx_queue");
+        }
+        ws->uploaded += count;
+        ws->last_tx_ms = now_ms;
+    }
+    return 0;
+}
+#endif
+
 int xc_ws_poll(unsigned now_ms)
 {
     if (!ws || failure) {
         return -1;
     }
+#if XC_JOY_DUPLEX
+    if (ws->source == DUPLEX_MIC) {
+        return ws->stage == UPLOAD ? poll_duplex(now_ms) : 0;
+    }
+#endif
     int ping = ws->stage == WAIT_REPLY;
     if ((!ping && ws->stage != UPLOAD) ||
         (ws->uploaded && now_ms - ws->last_tx_ms < (ping ? PING_INTERVAL_MS : ws->frame_ms))) {
@@ -316,10 +412,10 @@ int xc_ws_poll(unsigned now_ms)
     if (ws->uploaded < ws->packet_count) {
         const unsigned char *packet;
         unsigned size;
-        if (ws->live_mic) {
+        if (ws->source == RECORDED_MIC) {
             packet = NULL;
             size = xc_voice_packet(ws->uploaded, &packet);
-            if (!packet || !size || size > sizeof(ws->upload) - 8) {
+            if (!packet || !size || size > XC_VOICE_PACKET_LIMIT) {
                 return fail("mic_packet");
             }
         } else {
@@ -335,15 +431,7 @@ int xc_ws_poll(unsigned now_ms)
         ws->last_tx_ms = now_ms;
         return 0;
     }
-    char mid[37];
-    uuid_v4(mid);
-    const char *format = ping ? "{\"mid\":\"%s\",\"contentType\":\"PING\"}" :
-        "{\"mid\":\"%s\",\"contentType\":\"EVENT\",\"content\":{\"eventType\":\"CLIENT_AUDIO_FINISH\"}}";
-    int n = snprintf((char *)ws->upload + 8, sizeof(ws->upload) - 8, format, mid);
-    if (n <= 0 || (unsigned)n >= sizeof(ws->upload) - 8) {
-        return fail("event_size");
-    }
-    if (send_frame(1, ws->upload, n)) {
+    if (send_question_event(ping)) {
         return -1;
     }
     ws->last_tx_ms = now_ms;
@@ -352,7 +440,7 @@ int xc_ws_poll(unsigned now_ms)
     }
     ws->stage = WAIT_REPLY;
     printf("[JD-WS] TX CLIENT_AUDIO_FINISH packets=%u bytes=%u source=%s\n",
-           ws->uploaded, ws->uploaded_bytes, ws->live_mic ? "live_mic" : "fixed_question");
+           ws->uploaded, ws->uploaded_bytes, ws->source == RECORDED_MIC ? "live_mic" : "fixed_question");
     return 0;
 }
 
@@ -375,6 +463,172 @@ static int opus_direction(const cJSON *audio, const char *direction)
     return string_eq(FIELD(fmt, "codec"), "opus") && number_eq(FIELD(fmt, "sampleRate"), "16000", 16000) &&
            cJSON_IsTrue(binary ? binary : FIELD(audio, "binary"));
 }
+
+static int final_transcript(const cJSON *content)
+{
+    const cJSON *text = FIELD(content, "text");
+    if (!cJSON_IsString(text)) {
+        return fail("asr_empty");
+    }
+    char *s = text->valuestring;
+    for (char *p = s; *p; ++p) {
+        if ((unsigned char)*p < 32 || *p == 127) {
+            *p = ' ';
+        }
+    }
+    while (*s == ' ') {
+        ++s;
+    }
+    if (!*s) {
+        return ws->source == DUPLEX_MIC ? 0 : fail("asr_empty");
+    }
+    ws->asr_final = 1;
+    printf("[JD-WS] ASR final text=%s\n", s);
+    return 0;
+}
+
+#if XC_JOY_DUPLEX
+/* The documented last decimal component is the sequence within this WSS.
+ * A high-water mark rejects late events without retaining an unbounded ID list. */
+static int round_sequence(const char *id, unsigned *sequence)
+{
+    const char *p = strrchr(id, '_');
+    if (!p || !*++p) {
+        return -1;
+    }
+    unsigned value = 0;
+    for (; *p; ++p) {
+        if (*p < '0' || *p > '9' || value > (0xffffffffu - (unsigned)(*p - '0')) / 10) {
+            return -1;
+        }
+        value = value * 10 + (*p - '0');
+    }
+    *sequence = value;
+    return 0;
+}
+
+static int duplex_round(const cJSON *root, const cJSON *type, const cJSON *content, const cJSON *kind)
+{
+    if (string_eq(type, "PONG")) {
+        ws->awaiting_pong = 0;
+        return 0;
+    }
+    if (string_eq(type, "ASR")) {
+        return string_eq(FIELD(content, "textType"), "IS_FINAL") ? final_transcript(content) : 0;
+    }
+    if (string_eq(kind, "EMPTY_CONTENT") || string_eq(kind, "USER_AUDIT_FAIL")) {
+        printf("[JD-WS] RX %s continue listening\n", kind->valuestring);
+        return 0;
+    }
+    int interrupt = string_eq(kind, "CALL_AGENT_INTERRUPTED");
+    int sentence = string_eq(kind, "TTS_SENTENCE_START");
+    int start = string_eq(kind, "CALL_AGENT_START_EVENT");
+    int tts = string_eq(kind, "TTS_COMPLETE");
+    int complete = string_eq(kind, "COMPLETE");
+    if (!interrupt && !sentence && !start && !tts && !complete) {
+        return 0;
+    }
+    /* Raw binary messages carry no ID. A late or malformed subtitle closes
+     * this gate until a subtitle for the current turn arrives. */
+    if (sentence) {
+        ws->accept_audio = 0;
+    }
+    const cJSON *round = FIELD(content, "roundId");
+    const char *id = cJSON_IsString(round) ? round->valuestring : "";
+    unsigned seq = 0;
+    if (*id) {
+        if (strlen(id) >= sizeof(ws->round_id) || round_sequence(id, &seq)) {
+            return 0;
+        }
+        for (const char *p = id; *p; ++p) {
+            if ((unsigned char)*p < 33 || (unsigned char)*p > 126) {
+                return 0;
+            }
+        }
+    }
+    const cJSON *timestamp = FIELD(root, "t");
+    double time_ms = cJSON_IsNumber(timestamp) ? timestamp->valuedouble : 0;
+    if (interrupt) {
+        /* Some notifications identify the new input round; some omit the ID.
+         * Use server time to recognize a delayed, unlabelled interruption. */
+        const cJSON *onset = FIELD(FIELD(content, "eventData"), "startTime");
+        if (cJSON_IsNumber(onset) && onset->valuedouble > 0) {
+            time_ms = onset->valuedouble;
+        }
+        int stop = ws->has_playback && (*id ? seq >= ws->playback_index :
+                                       !time_ms || time_ms >= ws->playback_start_ms);
+        int targets_current = ws->round_id[0] && (*id ? seq >= ws->round_index :
+                              !time_ms || time_ms >= ws->round_start_ms) &&
+                              (ws->has_playback ? ws->playback_index == ws->round_index :
+                               ws->accept_audio || (*id && seq == ws->round_index));
+        if (targets_current) {
+            ws->interrupted = 1;
+            ws->accept_audio = 0;
+        }
+        if (stop) {
+            xc_reply_interrupt();
+            ws->has_playback = 0;
+        }
+        printf("[JD-WS] RX CALL_AGENT_INTERRUPTED roundId=%s action=%s\n",
+               *id ? id : "none", stop ? "abort_reply" : "continue");
+        return 0;
+    }
+    if (!*id) {
+        return 0;
+    }
+    if (!ws->round_id[0] || seq > ws->round_index) {
+        if (!start && !sentence) {
+            return 0;
+        }
+        strcpy(ws->round_id, id);
+        ws->round_index = seq;
+        ws->round_start_ms = time_ms;
+        ws->reply_packets = ws->reply_bytes = 0;
+        ws->accept_audio = ws->interrupted = ws->tts_done = ws->round_done = 0;
+        printf("[JD-WS] roundId=%s\n", id);
+    }
+    if (strcmp(ws->round_id, id) || ws->interrupted) {
+        return 0;
+    }
+    if (sentence) {
+        ws->accept_audio = !ws->tts_done;
+    }
+    if (tts && !ws->tts_done) {
+        ws->tts_done = 1;
+        ws->accept_audio = 0;
+        if (ws->reply_packets && xc_reply_play()) {
+            return fail("reply_play");
+        }
+    }
+    if (complete && !ws->round_done) {
+        ws->round_done = 1;
+        printf("[JD-WS] RX COMPLETE roundId=%s packets=%u bytes=%u continue listening\n",
+               id, ws->reply_packets, ws->reply_bytes);
+    }
+    return 0;
+}
+
+static int duplex_audio(void)
+{
+    if (!ws->accept_audio) {
+        return 0;
+    }
+    if (ws->has_playback && ws->playback_index != ws->round_index) {
+        /* Leave a normal sealed reply playing up to the first new audio. */
+        xc_reply_interrupt();
+        ws->has_playback = 0;
+    }
+    if (!ws->message_size || xc_reply_append((unsigned char *)ws->message, ws->message_size)) {
+        return fail("reply_packet");
+    }
+    ws->has_playback = 1;
+    ws->playback_index = ws->round_index;
+    ws->playback_start_ms = ws->round_start_ms;
+    ++ws->reply_packets;
+    ws->reply_bytes += ws->message_size;
+    return 0;
+}
+#endif
 
 static int round_message(const cJSON *type, const cJSON *content, const cJSON *kind)
 {
@@ -412,25 +666,7 @@ static int round_message(const cJSON *type, const cJSON *content, const cJSON *k
         ws->agent_started = 1;
     }
     if (string_eq(type, "ASR") && string_eq(FIELD(content, "textType"), "IS_FINAL")) {
-        const cJSON *text = FIELD(content, "text");
-        if (!cJSON_IsString(text)) {
-            return fail("asr_empty");
-        }
-        char *s = text->valuestring;
-        /* Keep one serial line per event and accept the UTF-8 transcript verbatim. */
-        for (char *p = s; *p; ++p) {
-            if ((unsigned char)*p < 32 || *p == 127) {
-                *p = ' ';
-            }
-        }
-        while (*s == ' ') {
-            ++s;
-        }
-        if (!*s) {
-            return fail("asr_empty");
-        }
-        ws->asr_final = 1;
-        printf("[JD-WS] ASR final text=%s\n", s);
+        return final_transcript(content);
     }
     if (!string_eq(type, "EVENT")) {
         return 0;
@@ -490,9 +726,22 @@ static int event(const cJSON *root)
         return 0;
     }
     if (!string_eq(FIELD(root, "requestId"), ws->request_id)) {
+#if XC_JOY_DUPLEX
+        if (ws->source == DUPLEX_MIC && ws->stage == UPLOAD) {
+            if (string_eq(kind, "TTS_SENTENCE_START")) {
+                ws->accept_audio = 0;
+            }
+            return 0;
+        }
+#endif
         return fail("request_id");
     }
     if (!defaults && !updated) {
+#if XC_JOY_DUPLEX
+        if (ws->source == DUPLEX_MIC) {
+            return duplex_round(root, type, content, kind);
+        }
+#endif
         return round_message(type, content, kind);
     }
     const cJSON *data = FIELD(content, "eventData");
@@ -516,8 +765,12 @@ static int event(const cJSON *root)
     }
     ws->stage = UPLOAD;
     puts("[JD-WS] PASS SERVER_VOICE_CHAT_UPDATED code=200 input=opus/16000 output=opus/16000 frame_ms=20 cbr=true binary=true\n");
+    if (ws->source == DUPLEX_MIC) {
+        puts("[JD-WS] DUPLEX READY mode=cloud_vad frame_ms=20\n");
+        return 0;
+    }
     printf("[JD-WS] TX question packets=%u frame_ms=%u source=%s\n",
-           ws->packet_count, ws->frame_ms, ws->live_mic ? "live_mic" : "fixed_question");
+           ws->packet_count, ws->frame_ms, ws->source == RECORDED_MIC ? "live_mic" : "fixed_question");
     return 0;
 }
 
@@ -560,14 +813,21 @@ static int finish_frame(void)
         if (ws->fin) {
             int rc = 0;
             if (ws->message_opcode == 2) {
-                if (ws->stage != WAIT_REPLY || ws->tts_done) {
-                    return fail("reply_order");
+#if XC_JOY_DUPLEX
+                if (ws->source == DUPLEX_MIC && ws->stage == UPLOAD) {
+                    rc = duplex_audio();
+                } else
+#endif
+                {
+                    if (ws->stage != WAIT_REPLY || ws->tts_done) {
+                        return fail("reply_order");
+                    }
+                    if (!ws->message_size || xc_reply_append((unsigned char *)ws->message, ws->message_size)) {
+                        return fail("reply_packet");
+                    }
+                    ++ws->reply_packets;
+                    ws->reply_bytes += ws->message_size;
                 }
-                if (!ws->message_size || xc_reply_append((unsigned char *)ws->message, ws->message_size)) {
-                    return fail("reply_packet");
-                }
-                ++ws->reply_packets;
-                ws->reply_bytes += ws->message_size;
             } else {
                 rc = parse_event();
             }
