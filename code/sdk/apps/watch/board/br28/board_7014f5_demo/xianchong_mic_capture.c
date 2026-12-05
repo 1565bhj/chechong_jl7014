@@ -125,6 +125,7 @@ static struct live_capture {
     unsigned packet_bytes;
     u8 packets[LIVE_PACKET_SLOTS][VOICE_PACKET_BYTES];
     unsigned produced, consumed, peak;
+    u32 last_stats_ms;
 } *live;
 _Static_assert(XC_OPUS_FRAME * 1000u == MIC_RATE * XC_VOICE_FRAME_MS &&
                XC_VOICE_PACKET_LIMIT == XC_OPUS_PACKET_LIMIT && MIC_FRAMES % XC_OPUS_FRAME == 0,
@@ -236,7 +237,7 @@ static void mic_input(void *priv, s16 *data, int len)
                 rt.first_us = now;
                 rt.first_ms = timer_get_ms();
             } else {
-                u32 gap = now - rt.last_us;
+                u32 gap = xc_rt_elapsed_us(rt.last_us, now);
                 rt.max_adc_gap_us = MAX(rt.max_adc_gap_us, gap);
                 rt.long_gaps += gap > BLOCK_US + BLOCK_US / 2;
             }
@@ -350,7 +351,7 @@ static u32 residual_hop(u32 start, const s16 *linear, const s16 *reference)
 {
     u32 begin = xc_rt_clock_us();
     xc_residual_process(residual_state, linear, reference, far_input);
-    u32 elapsed = xc_rt_clock_us() - begin;
+    u32 elapsed = xc_rt_elapsed_us(begin, xc_rt_clock_us());
     if (linear) {
         rt.live_hops++;
         rt.hop_total_us += elapsed;
@@ -395,7 +396,7 @@ static int process_block(const struct adc_block *input, unsigned start, struct p
     rt.active_ref_blocks += ref_power >= gate_power;
     u32 begin = xc_rt_clock_us();
     int err = xianchong_aec_process(near_input, far_input, linear_output);
-    times->linear_us = xc_rt_clock_us() - begin;
+    times->linear_us = xc_rt_elapsed_us(begin, xc_rt_clock_us());
     if (err) {
         return -1;
     }
@@ -439,8 +440,8 @@ static void capture_worker(void *priv)
         u32 begin = xc_rt_clock_us();
         int err = process_block(input, index * RT_BLOCK, &times);
         u32 end = xc_rt_clock_us();
-        u32 cost = end - begin;
-        u32 response = end - input->arrival_us;
+        u32 cost = xc_rt_elapsed_us(begin, end);
+        u32 response = xc_rt_elapsed_us(input->arrival_us, end);
         if (slow_blocks && !err && (response > BLOCK_US || times.v4_us[0] > HOP_US || times.v4_us[1] > HOP_US)) {
             // This worker owns the slot until completed advances. At most one
             // entry per captured block, including blocks delayed only in FIFO.
@@ -651,6 +652,10 @@ void xc_duplex_mic_stop(void)
         printf("[JD-MIC] LIVE_END in=%u out=%u adc_dropped=%u adc_peak=%u opus_peak=%u reason=%s\n",
                live->produced, live->consumed, rt.dropped, rt.peak_pending, live->peak,
                rt.error ? rt.error : "stop");
+        printf("[JD-MIC] LIVE_DSP adc_capacity=%u processed=%u proc_max_us=%u response_max_us=%u "
+               "ref_peak=%u ref_active_blocks=%u ref_clipped=%u\n",
+               fifo_capacity, rt.completed, rt.block_max_us, rt.response_max_us,
+               rt.ref_peak, rt.active_ref_blocks, rt.clipped);
         free(live->work);
         free(live);
         live = NULL;
@@ -691,6 +696,7 @@ int xc_duplex_mic_start(void)
     }
     spin_lock(&rt_lock);
     started_at = timer_get_ms();
+    live->last_stats_ms = started_at;
     collecting = 1;
     spin_unlock(&rt_lock);
     printf("[JD-MIC] LIVE_START rate=%u frame_ms=%u packet_bytes=%u\n",
@@ -704,7 +710,8 @@ int xc_duplex_mic_packet(u8 *dst, unsigned capacity)
         return -1;
     }
     spin_lock(&rt_lock);
-    if (!rt.error && timer_get_ms() - (rt.received ? rt.last_ms : started_at) > 1000u) {
+    u32 now = timer_get_ms();
+    if (!rt.error && now - (rt.received ? rt.last_ms : started_at) > 1000u) {
         rt.error = "adc_timeout";
     }
     int result = 0;
@@ -714,6 +721,15 @@ int xc_duplex_mic_packet(u8 *dst, unsigned capacity)
         memcpy(dst, live->packets[live->consumed % LIVE_PACKET_SLOTS], VOICE_PACKET_BYTES);
         live->consumed++;
         result = VOICE_PACKET_BYTES;
+    }
+    if (now - live->last_stats_ms >= 10000u) {
+        live->last_stats_ms = now;
+        unsigned in = live->produced, out = live->consumed;
+        unsigned pending = rt.queued - rt.completed, dropped = rt.dropped;
+        spin_unlock(&rt_lock);
+        printf("[JD-MIC] LIVE_STATS in=%u out=%u adc_pending=%u adc_dropped=%u opus_pending=%u\n",
+               in, out, pending, dropped, in - out);
+        return result;
     }
     spin_unlock(&rt_lock);
     return result;

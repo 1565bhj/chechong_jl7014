@@ -28,12 +28,17 @@ static inline int xc_rt_clock_start(void)
     return 0;
 }
 
-/* One MMIO read, safe in the ADC ISR and in the worker. Subtract ticks
- * before converting: a six-second session can cross the hardware rollover.
- * Each session must be shorter than 2^32 / 3 us (about 23.9 minutes). */
+/* One MMIO read, safe in the ADC ISR and in the worker. The session clock
+ * starts at zero and wraps after 2^32 / 3 us (about 23.9 minutes). */
 static inline u32 xc_rt_clock_us(void)
 {
     return (JL_TIMER0->CNT - xc_rt_clock_origin) / 3u;
+}
+
+/* All measured block/queue intervals are shorter than one timer period. */
+static inline u32 xc_rt_elapsed_us(u32 start, u32 end)
+{
+    return end >= start ? end - start : (0xffffffffu / 3u + 1u - start) + end;
 }
 
 #endif
