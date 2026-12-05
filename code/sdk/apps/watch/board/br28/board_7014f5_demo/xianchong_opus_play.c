@@ -10,6 +10,9 @@
 #include "tone_player.h"
 #include "xianchong_joy_config.h"
 #include "xianchong_mic_capture.h"
+#if XC_JOY_DUPLEX
+#include "xianchong_voice_input.h"
+#endif
 #include "xianchong_opus_play.h"
 
 /* BR28 SDK profile 1 expects an 80-byte SILK packet and outputs 16 kHz PCM. */
@@ -86,7 +89,8 @@ struct packet_block {
 /* CBR fixes the slot size for this round. Allocate just one block at a time. */
 struct reply_buffer {
     struct packet_block *first, *last;
-    u16 count, packet_bytes; /* count includes packets already consumed */
+    u32 count; /* includes packets already consumed */
+    u16 packet_bytes;
 };
 static struct reply_buffer receiving;
 
@@ -104,8 +108,8 @@ struct opus_playback {
     const struct __OPUSLIB_DEC_OPS *ops;
     struct audio_mixer_ch channel;
     u32 *work;
-    u32 last_write_ms;
-    u16 timer, index, offset, peak;
+    u32 last_write_ms, index;
+    u16 timer, offset, peak;
     struct reply_buffer audio;
     enum play_mode mode;
     u8 channel_open, waiting_for_packet;
@@ -150,6 +154,16 @@ void xc_reply_abort(void)
     stream_failed = 0;
     free_blocks(receiving.first);
     memset(&receiving, 0, sizeof(receiving));
+}
+
+void xc_reply_interrupt(void)
+{
+    /* COMPLETE can precede the last audible frame. A barge-in also cancels
+     * that sealed reply, while leaving local samples and the microphone alone. */
+    if (playing && playing->mode != PLAY_SAMPLE) {
+        finish("interrupted");
+    }
+    xc_reply_abort();
 }
 
 static void play_tick(void *priv)
@@ -231,10 +245,17 @@ static void play_tick(void *priv)
     }
 }
 
-static int other_audio_busy(void)
+static int other_audio_busy(int cloud_reply)
 {
-    return app_var.goto_poweroff_flag || tone_get_status() || bt_audio_is_running() ||
-           xianchong_mic_capture_busy();
+    if (app_var.goto_poweroff_flag || tone_get_status() || bt_audio_is_running()) {
+        return 1;
+    }
+#if XC_JOY_DUPLEX
+    if (cloud_reply && xc_duplex_mic_active()) {
+        return 0;
+    }
+#endif
+    return xianchong_mic_capture_busy();
 }
 
 static int start_playback(enum play_mode mode)
@@ -295,11 +316,17 @@ int xc_reply_append(const unsigned char *packet, unsigned bytes)
     if (stream_failed) {
         return reject_reply("stream_failed", bytes);
     }
-    if ((playing && playing->mode != STREAM_REPLY) || other_audio_busy()) {
+    if ((playing && playing->mode != STREAM_REPLY) || other_audio_busy(1)) {
         return reject_reply("audio_busy", bytes);
     }
     struct reply_buffer *queue = playing ? &playing->audio : &receiving;
-    if (queue->count >= MAX_REPLY_PACKETS) {
+    u32 pending = queue->count;
+#if XC_JOY_DUPLEX
+    if (playing && xc_duplex_mic_active()) {
+        pending -= playing->index;
+    }
+#endif
+    if (pending >= MAX_REPLY_PACKETS) {
         return reject_reply("reply_too_long", bytes);
     }
     if (pad_cloud_packet(packet, bytes, NULL) || (queue->count && bytes != queue->packet_bytes)) {
@@ -338,7 +365,7 @@ int xc_reply_play(void)
     if (stream_failed) {
         return reject_reply("stream_failed", 0);
     }
-    if ((playing && playing->mode != STREAM_REPLY) || other_audio_busy()) {
+    if ((playing && playing->mode != STREAM_REPLY) || other_audio_busy(1)) {
         return reject_reply("audio_busy", 0);
     }
     if (playing) {
@@ -356,7 +383,7 @@ int xc_reply_play(void)
 
 int xianchong_opus_play_start(void)
 {
-    if (receiving.count || playing || stream_failed || other_audio_busy()) {
+    if (receiving.count || playing || stream_failed || other_audio_busy(0)) {
         return -1;
     }
     return start_playback(PLAY_SAMPLE);

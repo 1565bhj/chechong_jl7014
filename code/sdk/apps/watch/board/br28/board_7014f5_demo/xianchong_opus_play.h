@@ -12,5 +12,7 @@ int xianchong_opus_play_busy(void);
 int xc_reply_append(const unsigned char *packet, unsigned bytes);
 int xc_reply_play(void);
 void xc_reply_abort(void);
+/* Cancel this cloud turn even if its final frames are still draining. */
+void xc_reply_interrupt(void);
 
 #endif
