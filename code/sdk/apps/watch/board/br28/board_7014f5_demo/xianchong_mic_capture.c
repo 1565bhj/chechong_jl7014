@@ -28,6 +28,10 @@
 #define AEC_EXPORT_REF_GAIN    8
 #define MIC_PREPARE_MS      1000u
 #define MIC_TICK_MS           20u
+#define VOICE_POST_TICK_MS     5u
+#define VOICE_AGC_BATCH       16u
+#define VOICE_OPUS_BATCH       6u
+#define VOICE_OPUS_SLICE_US 3000u
 #define MIC_EXPORT_BYTES      64u
 #define MIC_TIMING_MARGIN_MS 100u
 
@@ -502,6 +506,8 @@ static void release_capture(void)
     } else if (phase == ENCODING_OPUS) {
         xc_opus_encode_stop();
         clock_remove_set(XIANCHONG_RT_CLK);
+    } else if (phase == COMPARING_AGC && voice.state == VOICE_RECORDING) {
+        clock_remove_set(XIANCHONG_RT_CLK);
     } else if (phase == SELF_TEST && aec_acquired) {
         xianchong_aec_close();
         aec_acquired = 0;
@@ -547,6 +553,11 @@ static void report_tick(void)
     agc_adv_Init(agc_state, &agc_params);
     agc_offset = agc_changed = 0;
     phase = COMPARING_AGC;
+    if (voice.state == VOICE_RECORDING) {
+        // The ADC and worker are idle. Service stored PCM on a shorter timer.
+        clock_add_set(XIANCHONG_RT_CLK);
+        sys_timer_modify(timer_id, VOICE_POST_TICK_MS);
+    }
     printf("[AGC] BEGIN id=%u stage=post_capture frame=%u max_db=12 ref=pg8 peak_target_dbfs=%d ndt_speech_thr_dbfs=%d\n",
            capture_id, (unsigned)AGC_FRAME, AGC_PEAK_TARGET_DBFS, AGC_NDT_SPEECH_THR_DBFS);
 }
@@ -562,7 +573,9 @@ static void agc_tick(void)
 {
     // ADC and its worker have stopped. Reuse their scratch buffers and bound
     // the work per timer tick so the power key is serviced between batches.
-    for (int frame = 0; frame < 8 && agc_offset < MIC_FRAMES; frame++, agc_offset += AGC_FRAME) {
+    unsigned batch = voice.state == VOICE_RECORDING ? VOICE_AGC_BATCH : 8u;
+    for (unsigned frame = 0; frame < batch && agc_offset < MIC_FRAMES;
+         frame++, agc_offset += AGC_FRAME) {
         struct export_frame *p = samples + agc_offset;
         for (unsigned i = 0; i < AGC_FRAME; i++) {
             near_input[i] = p[i].v4;
@@ -582,7 +595,9 @@ static void agc_tick(void)
     agc_state = NULL;
     if (voice.state == VOICE_RECORDING || !opus_capture_done) {
         phase = ENCODING_OPUS;
-        clock_add_set(XIANCHONG_RT_CLK);
+        if (voice.state != VOICE_RECORDING) {
+            clock_add_set(XIANCHONG_RT_CLK);
+        }
         if (xc_opus_encode_start(capture_id, MIC_FRAMES, read_agc_samples,
                                  voice.state == VOICE_RECORDING ? store_question : NULL)) {
             release_capture();
@@ -763,7 +778,17 @@ static void capture_tick(void *priv)
         return;
     }
     if (phase == ENCODING_OPUS) {
-        int result = xc_opus_encode_tick();
+        unsigned limit = voice.state == VOICE_RECORDING ? VOICE_OPUS_BATCH : 1;
+        u32 begin = xc_rt_clock_us();
+        int result = 0;
+        for (unsigned i = 0; i < limit; ++i) {
+            result = xc_opus_encode_tick();
+            // Yield between whole codec frames so app_core can process S4 and UART events.
+            if (result || (voice.state == VOICE_RECORDING &&
+                           xc_rt_clock_us() - begin >= VOICE_OPUS_SLICE_US)) {
+                break;
+            }
+        }
         if (result != 0) {
             if (voice.state == VOICE_RECORDING) {
                 if (result > 0 && voice.count == VOICE_PACKETS) {

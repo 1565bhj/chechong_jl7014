@@ -116,8 +116,8 @@ static int xc_opus_encode_start(u32 id, u32 samples, void (*read)(u32, s16 *, u1
     return 0;
 }
 
-// Encode and export one 20 ms vendor packet per timer callback so the power
-// key and other events can run between packets on the 115200 baud console.
+// Encode one 20 ms packet. The caller schedules short batches for dialogue
+// and one packet per timer tick for HEX export on the 115200 baud console.
 static int xc_opus_encode_tick(void)
 {
     if (!xc_opus_enc.work) {
