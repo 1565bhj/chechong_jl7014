@@ -130,6 +130,7 @@ static const char *const commands[] = {
     native_command, native_command, native_command
 };
 enum { SIM_TRIES = 10, SIM_INTERVAL_MS = 2000, REG_TRIES = 25, REG_INTERVAL_MS = 5000 };
+enum { MODEM_POLL_MS = 20, VOICE_SOCKET_POLL_MS = 5 };
 enum { DNS_TIMEOUT_MS = 130000, TCP_TIMEOUT_MS = 65000, TLS_OPEN_TIMEOUT_MS = 365000 };
 enum { SIM_UNAVAILABLE, SIM_READY, SIM_INITIALIZING };
 enum { ASYNC_PENDING, ASYNC_SUCCESS, ASYNC_FAILURE, DNS_NO_IPV4, ASYNC_CONFLICT };
@@ -300,6 +301,10 @@ static void finish_probe(const char *reason)
     if (stop_uart) {
         sys_timer_del(probe_timer);
         uart_deinit(UART_NUM_1);
+#if XC_JOY_LIVE_MIC
+    } else if (voice_phase && http_started) {
+        sys_timer_modify(probe_timer, MODEM_POLL_MS);
+#endif
     }
     unsigned saved = MIN(rx_bytes, sizeof(rx_prefix));
     printf("[4G] RX bytes=%u first=%u\n", (unsigned)rx_bytes, saved);
@@ -873,6 +878,10 @@ static const char *complete_async_result(void)
             if (voice_phase) {
                 puts("[WSS] BEGIN host=ws.joyinside.com socket=1\n");
 #if XC_JOY_LIVE_MIC
+                /* A hex MIPSEND command for one 20 ms packet occupies most
+                 * of that interval at 115200. Read its acknowledgements
+                 * promptly while keeping the WS audio pacer in control. */
+                sys_timer_modify(probe_timer, VOICE_SOCKET_POLL_MS);
                 int result = xc_ws_start_mic(XC_JOY_BOT_ID, xc_auth_token(), queue_ws_write);
 #else
                 int result = xc_ws_start(XC_JOY_BOT_ID, xc_auth_token(), queue_ws_write);
@@ -2017,7 +2026,7 @@ static int modem_probe_init(void)
         .parity = UART_PARITY_DISABLE,
     };
     const struct uart_dma_config dma = {
-        .rx_timeout_thresh = 4000, .frame_size = 64,
+        .rx_timeout_thresh = XC_JOY_LIVE_MIC ? 1000 : 4000, .frame_size = 64,
         .event_mask = UART_EVENT_RX_FIFO_OVF, .irq_callback = modem_irq,
         .irq_priority = 1, .rx_cbuffer = modem_rx_dma, .rx_cbuffer_size = sizeof(modem_rx_dma),
     };
@@ -2048,7 +2057,7 @@ static int modem_probe_init(void)
     // R35 holds U3 PWR_ON/OFF low. PC1 switches VBAT_LTE; PG0 holds DTR awake.
     gpio_direction_output(IO_PORTG_00, 0);
     gpio_direction_output(IO_PORTC_01, 1);
-    probe_timer = sys_timer_add(NULL, modem_tick, 20);
+    probe_timer = sys_timer_add(NULL, modem_tick, MODEM_POLL_MS);
     if (!probe_timer) {
         gpio_direction_output(IO_PORTC_01, 0);
         uart_deinit(port);
