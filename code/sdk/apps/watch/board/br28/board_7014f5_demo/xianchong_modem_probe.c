@@ -30,8 +30,23 @@ enum {
     SSL_AUTH, SSL_CERT, SSL_VERSION, SSL_IGNORESTAMP, SSL_IGNOREVERIFY, SSL_SNI,
     SSL_SOCKET, SSL_CERT_LIST, CA_WRITE, CA_READ, TLS_SET, TLS_VERIFY, TLS_OPEN, HTTPS_HEAD,
     TLS_CLOSE, TLS_559_STATE, NATIVE_CREATE, NATIVE_SSL, NATIVE_VERIFY, NATIVE_CACHE,
-    NATIVE_TIMEOUT, NATIVE_REQUEST, NATIVE_TERM, NATIVE_DELETE, DONE
+    NATIVE_TIMEOUT, NATIVE_REQUEST, NATIVE_TERM, NATIVE_DELETE, DONE,
+#if XC_JOY_DUPLEX
+    MODEM_REBOOT
+#endif
 };
+#if XC_JOY_DUPLEX
+/* MIPOPEN's timeout covers TCP. ML307Y counts the TLS negotiation separately. */
+#define OPEN_TCP_SECONDS 10
+#define OPEN_TLS_SECONDS 10
+#define AT_NUMBER_(n) #n
+#define AT_NUMBER(n) AT_NUMBER_(n)
+#define OPEN_TCP_ARG AT_NUMBER(OPEN_TCP_SECONDS)
+enum { DUPLEX_OPEN_MS = (OPEN_TCP_SECONDS + OPEN_TLS_SECONDS) * 1000 + 5000,
+       DUPLEX_CLOSE_MS = 5000, OPEN_REPORT_MS = 5000, MODEM_REBOOT_MS = 15000 };
+#else
+#define OPEN_TCP_ARG "60"
+#endif
 // Windows ROOT GlobalSign Root CA - R3. DER SHA-256:
 // cbb522d7b7f127ad6a0113865bdf1cd4102e7d0759af635a7cf4720dc963c53b
 // The UART DMA reads the entire PEM from aligned, writable memory.
@@ -67,6 +82,9 @@ static const struct {
 } tls_settings[] = {
     { "auth", "1" },
     { "version", "3" },       // TLS 1.2
+#if XC_JOY_DUPLEX
+    { "negotime", AT_NUMBER(OPEN_TLS_SECONDS) },
+#endif
     { "ignorestamp", "0" },
     { "ignoreverify", "0" },
     { "session", "0" },       // Full handshake on each test
@@ -133,7 +151,7 @@ static const char *const commands[] = {
     ca_write_command,
     "AT+MSSLCERTRD=\"" ROOT_CA_NAME "\"",
     tls_config_command, tls_config_command,
-    "AT+MIPOPEN=1,\"TCP\",\"ws.joyinside.com\",443,60,0",
+    "AT+MIPOPEN=1,\"TCP\",\"ws.joyinside.com\",443," OPEN_TCP_ARG ",0",
     "socket_data",
     "AT+MIPCLOSE=1",
     "AT+MIPSTATE=1",
@@ -156,6 +174,8 @@ enum { UART_FAST_BAUD = 230400, UART_BASE_BAUD = 115200, SYNC_PROBE_MS = 250,
        SYNC_TRIES_PER_BAUD = 6, SYNC_TRIES_TOTAL = 120 };
 static u32 modem_baud = UART_FAST_BAUD;
 static u8 baud_info_done;
+static u8 reboot_before_retry, open_wait_reported;
+static u32 rx_at_open_ack;
 #endif
 static u8 modem_rx_chunk[XC_JOY_DEVICE_AUTH ? 512 : 256];
 static u8 modem_tx[sizeof(http_send_command)] __attribute__((aligned(4)));
@@ -290,6 +310,11 @@ void xianchong_dialog_wake(void)
 static void begin_mic_network(void)
 {
     step = SYNC;
+#if XC_JOY_DUPLEX
+    if (reboot_before_retry) {
+        step = MODEM_REBOOT;
+    }
+#endif
     waiting = attempts = got_payload = 0;
     sim_state = reg_status = 0;
     attach_state = 0xff;
@@ -323,10 +348,15 @@ static void begin_mic_network(void)
 /* Use literal endpoint commands, which are also safe to put in logs. */
 static const char *step_command(unsigned index)
 {
+#if XC_JOY_DUPLEX
+    if (index == MODEM_REBOOT) {
+        return "AT+MREBOOT=0";
+    }
+#endif
 #if XC_JOY_DEVICE_AUTH
     if (!voice_phase) {
         if (index == TLS_OPEN) {
-            return "AT+MIPOPEN=2,\"TCP\",\"api.joyinside.com\",443,60,0";
+            return "AT+MIPOPEN=2,\"TCP\",\"api.joyinside.com\",443," OPEN_TCP_ARG ",0";
         }
         if (index == TLS_CLOSE) {
             return "AT+MIPCLOSE=2";
@@ -885,7 +915,7 @@ static int tls_config_matches(const char *p)
         if (read_field(&p) != 1 || *p++ != ',' || read_field(&p) != 1) {
             return 0;
         }
-    } else if (read_field(&p) != tls_settings[tls_setting].value[0] - '0') {
+    } else if (read_field(&p) != data_length(tls_settings[tls_setting].value, 255)) {
         return 0;
     }
     return !*p;
@@ -933,6 +963,12 @@ static const char *complete_async_result(void)
         return NULL;
     }
     if (async_result == ASYNC_FAILURE) {
+#if XC_JOY_DUPLEX
+        if (step == TLS_OPEN && tls_open_code == 552) { /* Instance already in use. */
+            close_after_open_failure("tls_socket_in_use");
+            return NULL;
+        }
+#endif
         if (!XC_JOY_DUPLEX && step == TLS_OPEN && tls_socket() == 1 && tls_open_code == 559) {
             puts("[4G] Native HTTPS BEGIN socket=559 host=ws.joyinside.com context=1\n");
             native_started = 1;
@@ -1207,6 +1243,12 @@ static const char *complete_command(void)
     }
     if (is_async_query()) {
         printf("[4G] RX OK cmd=%s\n", step_command(step));
+#if XC_JOY_DUPLEX
+        if (step == TLS_OPEN) {
+            rx_at_open_ack = rx_bytes;
+            open_wait_reported = 0;
+        }
+#endif
         waiting = 0;
         async_command_ok = 1;
         return complete_async_result();
@@ -1288,6 +1330,13 @@ static void close_after_open_failure(const char *reason)
 {
     open_failure = reason;
     failed_open_step = step;
+#if XC_JOY_DUPLEX
+    /* Open URCs carry only an instance number. A new modem boot separates a
+     * late result for this socket from a later attempt to use the same ID. */
+    if (step == TLS_OPEN) {
+        reboot_before_retry = 1;
+    }
+#endif
     printf("[4G] %s open uncertain reason=%s, attempting close id=%d\n",
            current_socket_id() ? "TLS" : "TCP", reason, current_socket_id());
     step = step == TCP_OPEN ? TCP_CLOSE : TLS_CLOSE;
@@ -1594,6 +1643,17 @@ static const char *accept_native_line(void)
 
 static const char *accept_line(void)
 {
+#if XC_JOY_DUPLEX
+    if (step == MODEM_REBOOT) {
+        if (attempts && !strcmp(line, "+MATREADY")) {
+            puts("[4G] modem ready after recovery; resync UART1\n");
+            reboot_before_retry = baud_info_done = 0;
+            step = SYNC;
+            waiting = attempts = got_payload = 0;
+        }
+        return NULL;
+    }
+#endif
     if (!strcmp(line, step_command(step))) {
         return NULL;
     }
@@ -1693,6 +1753,10 @@ static const char *accept_line(void)
     }
     if (modem_error) {
 #if XC_JOY_DUPLEX
+        if (step == TLS_OPEN && !strncmp(line, "+CME ERROR:", 11) && data_length(line + 11, 65535) == 552) {
+            close_after_open_failure("tls_socket_in_use");
+            return NULL;
+        }
         if (step == SYNC) {
             return NULL; /* Boot URCs or a mismatched rate can yield an error. */
         }
@@ -2153,6 +2217,12 @@ static void modem_tick(void *priv)
     }
     u32 response_timeout = step == SYNC ? 1000u : 3000u;
 #if XC_JOY_DUPLEX
+    if (step == MODEM_REBOOT && waiting) {
+        if (now - last_send >= MODEM_REBOOT_MS) {
+            finish_probe("modem_ready_timeout");
+        }
+        return;
+    }
     if (step == SYNC) {
         response_timeout = SYNC_PROBE_MS;
     }
@@ -2173,10 +2243,28 @@ static void modem_tick(void *priv)
             // The modem allows up to 300 seconds for TLS in addition to TCP establishment.
             timeout = TLS_OPEN_TIMEOUT_MS;
         }
+#if XC_JOY_DUPLEX
+        if (step == TLS_OPEN) {
+            timeout = DUPLEX_OPEN_MS;
+            if (!open_wait_reported && now - last_send >= OPEN_REPORT_MS) {
+                open_wait_reported = 1;
+                printf("[4G] TLS open pending id=%d elapsed_ms=%u rx_since_ack=%u limit_ms=%u\n",
+                       tls_socket(), now - last_send, rx_bytes - rx_at_open_ack, timeout);
+            }
+        } else if (step == TLS_CLOSE && open_failure) {
+            timeout = DUPLEX_CLOSE_MS;
+        }
+#endif
         if (now - last_send < timeout) {
             return;
         }
         if (is_socket_open()) {
+#if XC_JOY_DUPLEX
+            if (step == TLS_OPEN) {
+                printf("[4G] TLS open result missing id=%d elapsed_ms=%u rx_since_ack=%u\n",
+                       tls_socket(), now - last_send, rx_bytes - rx_at_open_ack);
+            }
+#endif
             close_after_open_failure(current_socket_id() ? "tls_timeout" : "tcp_timeout");
         } else {
             const char *reason = current_socket_id() ? "tls_timeout" : "tcp_timeout";
