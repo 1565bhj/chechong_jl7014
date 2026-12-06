@@ -18,6 +18,9 @@ void xc_voice_release(void);
 // app_core owns the live stream. Returns XC_DUPLEX_OPUS_BYTES for one complete
 // frame, zero while waiting, or a negative value on error.
 int xc_duplex_mic_start(void);
+// Reserve extra Opus frames while an explicitly requested dialogue is connecting.
+int xc_duplex_mic_start_buffered(void);
+int xc_duplex_mic_pending(void); // Number of unsent frames, or -1 if capture failed.
 int xc_duplex_mic_active(void);
 int xc_duplex_mic_packet(unsigned char *dst, unsigned capacity);
 void xc_duplex_mic_stop(void);

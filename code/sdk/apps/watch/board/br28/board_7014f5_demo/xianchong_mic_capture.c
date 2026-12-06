@@ -111,6 +111,7 @@ static u8 opus_capture_done;
 #define VOICE_PACKETS (MIC_FRAMES / XC_OPUS_FRAME)
 #define VOICE_PACKET_BYTES 80u // SDK quality 1, 32 kbit/s CBR, 20 ms per packet.
 #define LIVE_PACKET_SLOTS 64u
+#define CONNECT_PACKET_SLOTS 512u
 #define LIVE_REF_HOPS (XC_RESIDUAL_DELAY / XC_RESIDUAL_HOP)
 _Static_assert(XC_OPUS_FRAME == 2 * AGC_FRAME && LIVE_REF_HOPS > 0, "live AGC and Opus alignment");
 static struct live_capture {
@@ -124,6 +125,7 @@ static struct live_capture {
     u8 encoded[XC_DUPLEX_OPUS_BYTES];
     unsigned packet_bytes;
     u8 packets[LIVE_PACKET_SLOTS][XC_DUPLEX_OPUS_BYTES];
+    u8 (*connect_packets)[XC_DUPLEX_OPUS_BYTES];
     unsigned produced, consumed, peak;
     u32 last_stats_ms;
 } *live;
@@ -306,10 +308,12 @@ static void live_encode_frame(struct live_capture *s)
     if (!rt.error) {
         if (result || s->pcm_read != XC_OPUS_FRAME || s->packet_bytes != XC_DUPLEX_OPUS_BYTES) {
             rt.error = "opus_frame";
-        } else if (used == LIVE_PACKET_SLOTS) {
+        } else if (used == (s->connect_packets ? CONNECT_PACKET_SLOTS : LIVE_PACKET_SLOTS)) {
             rt.error = "opus_queue_full";
         } else {
-            memcpy(s->packets[s->produced % LIVE_PACKET_SLOTS], s->encoded, XC_DUPLEX_OPUS_BYTES);
+            u8 *slot = s->connect_packets ? s->connect_packets[s->produced % CONNECT_PACKET_SLOTS] :
+                                            s->packets[s->produced % LIVE_PACKET_SLOTS];
+            memcpy(slot, s->encoded, XC_DUPLEX_OPUS_BYTES);
             s->produced++;
             s->peak = MAX(s->peak, used + 1);
         }
@@ -657,6 +661,7 @@ void xc_duplex_mic_stop(void)
                fifo_capacity, rt.completed, rt.block_max_us, rt.response_max_us,
                rt.ref_peak, rt.active_ref_blocks, rt.clipped);
         free(live->work);
+        free(live->connect_packets);
         free(live);
         live = NULL;
     }
@@ -665,7 +670,7 @@ void xc_duplex_mic_stop(void)
     phase = IDLE;
 }
 
-int xc_duplex_mic_start(void)
+static int start_duplex_mic(int buffer_before_connect)
 {
     if (phase != IDLE || voice.state != VOICE_IDLE || shutting_down || app_var.goto_poweroff_flag ||
         bt_audio_is_running() || tone_get_status() || xianchong_opus_play_busy()) {
@@ -678,7 +683,10 @@ int xc_duplex_mic_start(void)
     int size = agc_adv_QueryBufferSize(&agc_params);
     agc_state = size > 0 ? malloc(size) : NULL;
     const char *error = NULL;
-    if (!live || !agc_state) {
+    if (live && buffer_before_connect) {
+        live->connect_packets = malloc(CONNECT_PACKET_SLOTS * sizeof(*live->connect_packets));
+    }
+    if (!live || !agc_state || (buffer_before_connect && !live->connect_packets)) {
         error = "no_ram";
     } else if (start_live_encoder(live)) {
         error = "opus_open";
@@ -704,6 +712,27 @@ int xc_duplex_mic_start(void)
     return 0;
 }
 
+int xc_duplex_mic_start(void)
+{
+    return start_duplex_mic(0);
+}
+
+int xc_duplex_mic_start_buffered(void)
+{
+    return start_duplex_mic(1);
+}
+
+int xc_duplex_mic_pending(void)
+{
+    if (!xc_duplex_mic_active()) {
+        return -1;
+    }
+    spin_lock(&rt_lock);
+    int count = rt.error ? -1 : (int)(live->produced - live->consumed);
+    spin_unlock(&rt_lock);
+    return count;
+}
+
 int xc_duplex_mic_packet(u8 *dst, unsigned capacity)
 {
     if (!dst || capacity < XC_DUPLEX_OPUS_BYTES || !xc_duplex_mic_active()) {
@@ -715,23 +744,37 @@ int xc_duplex_mic_packet(u8 *dst, unsigned capacity)
         rt.error = "adc_timeout";
     }
     int result = 0;
+    void *drained = NULL;
     if (rt.error) {
         result = -1;
     } else if (live->consumed != live->produced) {
-        memcpy(dst, live->packets[live->consumed % LIVE_PACKET_SLOTS], XC_DUPLEX_OPUS_BYTES);
+        const u8 *slot = live->connect_packets ? live->connect_packets[live->consumed % CONNECT_PACKET_SLOTS] :
+                                                 live->packets[live->consumed % LIVE_PACKET_SLOTS];
+        memcpy(dst, slot, XC_DUPLEX_OPUS_BYTES);
         live->consumed++;
         result = XC_DUPLEX_OPUS_BYTES;
     }
-    if (now - live->last_stats_ms >= 10000u) {
+    if (live->connect_packets && live->consumed == live->produced) {
+        drained = live->connect_packets;
+        live->connect_packets = NULL;
+    }
+    int report = now - live->last_stats_ms >= 10000u;
+    unsigned in = 0, out = 0, pending = 0, dropped = 0;
+    if (report) {
         live->last_stats_ms = now;
-        unsigned in = live->produced, out = live->consumed;
-        unsigned pending = rt.queued - rt.completed, dropped = rt.dropped;
-        spin_unlock(&rt_lock);
-        printf("[JD-MIC] LIVE_STATS in=%u out=%u adc_pending=%u adc_dropped=%u opus_pending=%u\n",
-               in, out, pending, dropped, in - out);
-        return result;
+        in = live->produced;
+        out = live->consumed;
+        pending = rt.queued - rt.completed;
+        dropped = rt.dropped;
     }
     spin_unlock(&rt_lock);
+    if (drained) {
+        free(drained);
+    }
+    if (report) {
+        printf("[JD-MIC] LIVE_STATS in=%u out=%u adc_pending=%u adc_dropped=%u opus_pending=%u\n",
+               in, out, pending, dropped, in - out);
+    }
     return result;
 }
 

@@ -216,8 +216,18 @@ static void begin_mic_network(void);
 
 #if XC_JOY_DUPLEX
 enum { RETRY_MIN_MS = 5000, RETRY_MAX_MS = 60000, WAKE_WAIT_MS = 30000 };
+enum { BUFFERED_WAKE_MS = 10000 }; /* Leave headroom in the 512 x 20 ms Opus queue. */
 static u32 retry_at, retry_delay, wake_at;
-static u8 wake_pending, retry_on_wake_only;
+static u8 wake_pending, retry_on_wake_only, buffered_wake;
+
+static void discard_buffered_wake(const char *reason)
+{
+    if (buffered_wake) {
+        buffered_wake = wake_pending = 0;
+        xc_duplex_mic_stop();
+        printf("[JD-DUPLEX] COLD_MIC discarded reason=%s; say wake word again\n", reason);
+    }
+}
 #else
 static void dialog_ready(void)
 {
@@ -236,13 +246,23 @@ void xianchong_dialog_wake(void)
     }
     wake_pending = 1;
     wake_at = timer_get_ms();
+    int standby = ws_tx && ws_tx->standby_ready && !http_error && !http_peer_closed;
     printf("[JD-DUPLEX] WAKE path=%s\n", dialog_state == DIALOG_IDLE ? "retry" :
-           ws_tx && ws_tx->standby_ready && !http_error && !http_peer_closed ? "standby" : "connecting");
+           standby ? "standby" : "connecting");
     if (dialog_state == DIALOG_IDLE) {
         /* An explicit wake can shorten background backoff. Keep the initial
          * drain interval for late modem replies from the old socket. */
         retry_on_wake_only = 0;
         retry_delay = RETRY_MIN_MS;
+    }
+    if (!standby) {
+        if (xc_duplex_mic_start_buffered() == 0) {
+            buffered_wake = 1;
+            printf("[JD-DUPLEX] COLD_MIC listening wake_ms=%u limit_ms=%u\n",
+                   timer_get_ms() - wake_at, BUFFERED_WAKE_MS);
+        } else {
+            puts("[JD-DUPLEX] COLD_MIC unavailable; wait for LISTENING before speaking\n");
+        }
     }
 #else
     if (dialog_state != DIALOG_IDLE || app_var.goto_poweroff_flag) {
@@ -285,7 +305,7 @@ static void begin_mic_network(void)
     native_cleanup = "not_created";
     dialog_state = DIALOG_NETWORK;
 #if XC_JOY_DUPLEX
-    puts("[JD-DUPLEX] PRECONNECT mic=off\n");
+    puts(buffered_wake ? "[JD-DUPLEX] PRECONNECT mic=buffering\n" : "[JD-DUPLEX] PRECONNECT mic=off\n");
 #else
     printf("[JD-MIC] NETWORK source=live_mic packets=%u\n", xc_voice_packets());
 #endif
@@ -396,6 +416,7 @@ static void finish_probe(const char *reason)
     }
 #if XC_JOY_DEVICE_AUTH
 #if XC_JOY_DUPLEX
+    discard_buffered_wake(app_var.goto_poweroff_flag ? "poweroff" : "connection_failed");
     xc_duplex_mic_stop();
     xc_reply_interrupt();
 #else
@@ -1252,6 +1273,9 @@ static void fail_http(const char *reason)
     if (!http_error) {
         http_error = reason;
 #if XC_JOY_LIVE_MIC
+#if XC_JOY_DUPLEX
+        discard_buffered_wake(reason);
+#endif
         if (voice_phase) {
 #if XC_JOY_DUPLEX
             xc_duplex_mic_stop();
@@ -1771,7 +1795,11 @@ static void modem_tick(void *priv)
 {
 #if XC_JOY_LIVE_MIC
 #if XC_JOY_DUPLEX
-    if (wake_pending && timer_get_ms() - wake_at >= WAKE_WAIT_MS) {
+    if (buffered_wake && (app_var.goto_poweroff_flag || xc_duplex_mic_pending() < 0)) {
+        discard_buffered_wake(app_var.goto_poweroff_flag ? "poweroff" : "capture_stopped");
+    } else if (buffered_wake && timer_get_ms() - wake_at >= BUFFERED_WAKE_MS) {
+        discard_buffered_wake("connect_timeout");
+    } else if (wake_pending && timer_get_ms() - wake_at >= WAKE_WAIT_MS) {
         wake_pending = 0;
         puts("[JD-DUPLEX] wake expired; say wake word again\n");
     }
@@ -1964,16 +1992,24 @@ static void modem_tick(void *priv)
             xc_ws_duplex_ready()) {
             if (!ws_tx->standby_ready) {
                 ws_tx->standby_ready = 1;
-                puts("[JD-DUPLEX] STANDBY mic=off say wake word\n");
+                if (!buffered_wake) {
+                    puts("[JD-DUPLEX] STANDBY mic=off say wake word\n");
+                }
             }
             if (wake_pending) {
                 wake_pending = 0;
-                if (xc_duplex_mic_start() < 0) {
+                if (!buffered_wake && xc_duplex_mic_start() < 0) {
                     fail_http("duplex_mic_start");
                 } else {
                     ws_tx->mic_started = 1;
                     retry_delay = 0;
-                    printf("[JD-DUPLEX] LISTENING speak now wake_ms=%u\n", timer_get_ms() - wake_at);
+                    if (buffered_wake) {
+                        buffered_wake = 0;
+                        printf("[JD-DUPLEX] UPLINK_READY buffered_frames=%d wake_to_link_ms=%u\n",
+                               xc_duplex_mic_pending(), timer_get_ms() - wake_at);
+                    } else {
+                        printf("[JD-DUPLEX] LISTENING speak now wake_ms=%u\n", timer_get_ms() - wake_at);
+                    }
                 }
             } else if (now - ws_tx->started >= RETRY_MAX_MS) {
                 retry_delay = 0;

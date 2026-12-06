@@ -540,7 +540,7 @@ static int duplex_round(const cJSON *root, const cJSON *type, const cJSON *conte
     }
     /* A preconnected device has no active local dialogue yet. In particular,
      * a server-side greeting must not open the playback gate before wake. */
-    if (!xc_duplex_mic_active()) {
+    if (!xc_duplex_mic_active() || !ws->uploaded) {
         return 0;
     }
     if (string_eq(type, "ASR")) {
