@@ -140,7 +140,8 @@ static const char *const commands[] = {
     native_command, native_command, native_command, native_command,
     native_command, native_command, native_command
 };
-enum { SIM_TRIES = 10, SIM_INTERVAL_MS = 2000, REG_TRIES = 25, REG_INTERVAL_MS = 5000 };
+enum { SIM_TRIES = 10, SIM_INTERVAL_MS = 2000, REG_INTERVAL_MS = 5000, REG_WAIT_MS = 120000 };
+enum { REG_FAST_INTERVAL_MS = 500, REG_FAST_WINDOW_MS = 10000 };
 enum { MODEM_POLL_MS = 20, VOICE_SOCKET_POLL_MS = 5 };
 enum { DNS_TIMEOUT_MS = 130000, TCP_TIMEOUT_MS = 65000, TLS_OPEN_TIMEOUT_MS = 365000 };
 enum { SIM_UNAVAILABLE, SIM_READY, SIM_INITIALIZING };
@@ -155,6 +156,7 @@ static u32 rx_bytes;
 static u8 rx_prefix[48];
 static u16 probe_timer;
 static u32 last_send;
+static u32 registration_started;
 static u8 step, attempts, waiting, got_payload;
 static u8 sim_state, reg_status;
 static u8 attach_state = 0xff;
@@ -1184,7 +1186,7 @@ static const char *complete_command(void)
         if (reg_status == 3) {
             return "registration_denied";
         }
-        return attempts < REG_TRIES ? NULL : "registration_timeout";
+        return last_send - registration_started < REG_WAIT_MS ? NULL : "registration_timeout";
     }
     if (step == CONTEXT_QUERY) {
         printf("[4G] pdp config lines=%u\n", (unsigned)config_lines);
@@ -2119,6 +2121,14 @@ static void modem_tick(void *priv)
     }
     if (!waiting && attempts) {
         u32 interval = step == SIM_QUERY ? SIM_INTERVAL_MS : REG_INTERVAL_MS;
+        if (step == REG_QUERY) {
+            u32 elapsed = last_send - registration_started;
+            if (XC_JOY_DUPLEX && elapsed < REG_FAST_WINDOW_MS) {
+                interval = REG_FAST_INTERVAL_MS;
+            }
+            /* Keep a final registration query at the original two-minute limit. */
+            interval = MIN(interval, REG_WAIT_MS - elapsed);
+        }
         if (now - last_send < interval) {
             return;
         }
@@ -2149,6 +2159,9 @@ static void modem_tick(void *priv)
             finish_probe("tx_error");
         }
         return;
+    }
+    if (step == REG_QUERY && !attempts) {
+        registration_started = now;
     }
     attempts++;
     if (step == HTTPS_HEAD) {
