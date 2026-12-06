@@ -643,7 +643,8 @@ static int duplex_round(const cJSON *root, const cJSON *type, const cJSON *conte
 
 static int duplex_audio(void)
 {
-    if (!ws->accept_audio) {
+    /* S4 stops capture before release powers off the still-connected modem. */
+    if (!ws->accept_audio || !xc_duplex_mic_active()) {
         return 0;
     }
     if (ws->has_playback && ws->playback_index != ws->round_index) {
