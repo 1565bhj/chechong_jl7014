@@ -22,7 +22,7 @@
 enum {
     SYNC,
 #if XC_JOY_DUPLEX
-    ECHO_OFF,
+    ECHO_OFF, IPR_CURRENT, IPR_RANGE,
 #endif
     MODEL, REVISION, SIM_QUERY, REG_QUERY, SIGNAL_QUERY,
     ATTACH_QUERY, CONTEXT_QUERY, ACTIVE_QUERY, ADDRESS_QUERY, DNS_QUERY,
@@ -111,6 +111,7 @@ static const char *const commands[] = {
     "AT",
 #if XC_JOY_DUPLEX
     "ATE0", /* Echoed TX hex would consume the RX bandwidth needed by TTS. */
+    "AT+IPR?", "AT+IPR=?",
 #endif
     "AT+CGMM", "AT+CGMR", "AT+CPIN?", "AT+CEREG?", "AT+CSQ",
     "AT+CGATT?", "AT+CGDCONT?", "AT+CGACT?", "AT+CGPADDR",
@@ -148,7 +149,14 @@ enum { SIM_UNAVAILABLE, SIM_READY, SIM_INITIALIZING };
 enum { ASYNC_PENDING, ASYNC_SUCCESS, ASYNC_FAILURE, DNS_NO_IPV4, ASYNC_CONFLICT };
 enum { NATIVE_REQUEST_TIMEOUT_MS = 100000 };
 enum { HTTP_TIMEOUT_MS = 30000, HTTP_HEADER_LIMIT = 8192, HTTP_CLOSE_GRACE_MS = 3000 };
-static u8 modem_rx_dma[2048] __attribute__((aligned(4)));
+/* Keep the RX stall budget when the cellular UART runs at twice the rate. */
+static u8 modem_rx_dma[XC_JOY_DUPLEX ? 4096 : 2048] __attribute__((aligned(4)));
+#if XC_JOY_DUPLEX
+enum { UART_FAST_BAUD = 230400, UART_BASE_BAUD = 115200, SYNC_PROBE_MS = 250,
+       SYNC_TRIES_PER_BAUD = 6, SYNC_TRIES_TOTAL = 120 };
+static u32 modem_baud = UART_FAST_BAUD;
+static u8 baud_info_done;
+#endif
 static u8 modem_rx_chunk[XC_JOY_DEVICE_AUTH ? 512 : 256];
 static u8 modem_tx[sizeof(http_send_command)] __attribute__((aligned(4)));
 static volatile u8 rx_overflow;
@@ -1123,6 +1131,21 @@ static const char *accept_tcp_result(const char *p)
 // query. Reissue the same read-only query while SIM or LTE is starting up.
 static const char *complete_command(void)
 {
+#if XC_JOY_DUPLEX
+    if (step == ECHO_OFF && baud_info_done) {
+        step = MODEL;
+        attempts = waiting = got_payload = 0;
+        return NULL;
+    }
+    if (step == IPR_CURRENT || step == IPR_RANGE) {
+        if (step == IPR_RANGE) {
+            baud_info_done = 1;
+        }
+        step++;
+        attempts = waiting = got_payload = 0;
+        return NULL;
+    }
+#endif
     if (step == CA_WRITE || step == CA_READ) {
         if (step == CA_WRITE && !ca_sent) {
             return "ca_missing_prompt";
@@ -1236,6 +1259,9 @@ static const char *complete_command(void)
 #endif
     }
     if (step == REVISION) {
+#if XC_JOY_DUPLEX
+        printf("[4G] UART1 verified baud=%u 8N1\n", modem_baud);
+#endif
         puts("[4G] PASS AT model revision\n");
     }
     step++;
@@ -1666,6 +1692,15 @@ static const char *accept_line(void)
         return NULL;
     }
     if (modem_error) {
+#if XC_JOY_DUPLEX
+        if (step == SYNC) {
+            return NULL; /* Boot URCs or a mismatched rate can yield an error. */
+        }
+        if (step == IPR_CURRENT || step == IPR_RANGE) {
+            printf("[4G] %s unavailable\n", step_command(step));
+            return complete_command();
+        }
+#endif
         printf("[4G] RX %s\n", line);
 #if XC_JOY_DEVICE_AUTH
         if (step == CLOCK_QUERY || step == TIMEZONE_QUERY) {
@@ -1696,6 +1731,12 @@ static const char *accept_line(void)
     if (!strcmp(line, "OK")) {
         return complete_command();
     }
+#if XC_JOY_DUPLEX
+    if ((step == IPR_CURRENT || step == IPR_RANGE) && !strncmp(line, "+IPR:", 5)) {
+        printf("[4G] %s %s\n", step_command(step), line);
+        return NULL;
+    }
+#endif
     if (step == TLS_559_STATE && !strncmp(line, "+MIPSTATE:", 10)) {
         const char *p = line + 10;
         int id = read_field(&p);
@@ -2111,6 +2152,11 @@ static void modem_tick(void *priv)
         return;
     }
     u32 response_timeout = step == SYNC ? 1000u : 3000u;
+#if XC_JOY_DUPLEX
+    if (step == SYNC) {
+        response_timeout = SYNC_PROBE_MS;
+    }
+#endif
     if (step == CA_WRITE || step == CA_READ) {
         response_timeout = 10000;
     }
@@ -2138,7 +2184,30 @@ static void modem_tick(void *priv)
         }
         return;
     }
+#if XC_JOY_DUPLEX
+    if (waiting && (step == IPR_CURRENT || step == IPR_RANGE)) {
+        /* Recover command framing before using identity or network replies. */
+        baud_info_done = 1;
+        step = SYNC;
+        waiting = got_payload = attempts = 0;
+    }
+    if (step == SYNC && waiting && attempts < SYNC_TRIES_TOTAL && !(attempts % SYNC_TRIES_PER_BAUD)) {
+        u32 next_baud = modem_baud == UART_FAST_BAUD ? UART_BASE_BAUD : UART_FAST_BAUD;
+        if (uart_is_send_complete(UART_NUM_1) != 1) {
+            return;
+        }
+        if (uart_set_baudrate(UART_NUM_1, next_baud) <= 0 || uart_dma_rx_reset(UART_NUM_1) != UART_OK) {
+            finish_probe("uart_baud_switch");
+            return;
+        }
+        modem_baud = next_baud;
+        used = drop_line = rx_overflow = 0;
+        printf("[4G] UART1 probe baud=%u\n", modem_baud);
+    }
+    if (waiting && (step != SYNC || attempts >= SYNC_TRIES_TOTAL)) {
+#else
     if (waiting && (step != SYNC || attempts >= 30)) {
+#endif
         if (is_socket_open()) {
             printf("[4G] %s open command timed out; connection state unknown\n",
                    current_socket_id() ? "TLS" : "TCP");
@@ -2216,7 +2285,7 @@ static void modem_tick(void *priv)
 static int modem_probe_init(void)
 {
     const struct uart_config cfg = {
-        .baud_rate = 115200, .tx_pin = IO_PORTB_04, .rx_pin = IO_PORTB_05,
+        .baud_rate = XC_JOY_DUPLEX ? 230400 : 115200, .tx_pin = IO_PORTB_04, .rx_pin = IO_PORTB_05,
         .parity = UART_PARITY_DISABLE,
     };
     const struct uart_dma_config dma = {
@@ -2258,7 +2327,7 @@ static int modem_probe_init(void)
         puts("[4G] FAIL no_timer\n");
         return -1;
     }
-    puts("[4G] BEGIN PC1=on UART1 TX=PB4 RX=PB5 115200 8N1\n");
+    printf("[4G] BEGIN PC1=on UART1 TX=PB4 RX=PB5 %u 8N1\n", (unsigned)cfg.baud_rate);
 #if XC_JOY_DUPLEX
     begin_mic_network();
 #elif XC_JOY_LIVE_MIC
