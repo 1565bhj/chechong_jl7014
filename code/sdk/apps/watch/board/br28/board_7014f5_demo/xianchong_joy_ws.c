@@ -366,7 +366,7 @@ static int poll_duplex(unsigned now_ms)
         ws->heartbeat_ms = now_ms;
         return 0;
     }
-    if (now_ms - ws->last_tx_ms < 3 * XC_VOICE_FRAME_MS) {
+    if (!xc_duplex_mic_active() || now_ms - ws->last_tx_ms < 3 * XC_VOICE_FRAME_MS) {
         return 0;
     }
     unsigned count = 0;
@@ -534,6 +534,11 @@ static int duplex_round(const cJSON *root, const cJSON *type, const cJSON *conte
 {
     if (string_eq(type, "PONG")) {
         ws->awaiting_pong = 0;
+        return 0;
+    }
+    /* A preconnected device has no active local dialogue yet. In particular,
+     * a server-side greeting must not open the playback gate before wake. */
+    if (!xc_duplex_mic_active()) {
         return 0;
     }
     if (string_eq(type, "ASR")) {

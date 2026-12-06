@@ -189,7 +189,7 @@ struct ws_transport {
     u32 started;
     u8 sent_any;
 #if XC_JOY_DUPLEX
-    u8 mic_started;
+    u8 standby_ready, mic_started;
 #elif XC_JOY_LIVE_MIC
     u8 waiting_for_reply;
 #endif
@@ -212,21 +212,41 @@ static u8 dialog_state;
 
 static void begin_mic_network(void);
 
+#if XC_JOY_DUPLEX
+enum { RETRY_MIN_MS = 5000, RETRY_MAX_MS = 60000, WAKE_WAIT_MS = 30000 };
+static u32 retry_at, retry_delay, wake_at;
+static u8 wake_pending, retry_on_wake_only;
+#else
 static void dialog_ready(void)
 {
     dialog_state = DIALOG_IDLE;
     puts("[JD-MIC] READY say wake word\n");
 }
+#endif
 
 void xianchong_dialog_wake(void)
 {
+#if XC_JOY_DUPLEX
+    if (dialog_state == DIALOG_OFF || app_var.goto_poweroff_flag || wake_pending ||
+        (ws_tx && ws_tx->mic_started)) {
+        puts("[JD-MIC] wake ignored: busy\n");
+        return;
+    }
+    wake_pending = 1;
+    wake_at = timer_get_ms();
+    printf("[JD-DUPLEX] WAKE path=%s\n", dialog_state == DIALOG_IDLE ? "retry" :
+           ws_tx && ws_tx->standby_ready && !http_error && !http_peer_closed ? "standby" : "connecting");
+    if (dialog_state == DIALOG_IDLE) {
+        /* An explicit wake can shorten background backoff. Keep the initial
+         * drain interval for late modem replies from the old socket. */
+        retry_on_wake_only = 0;
+        retry_delay = RETRY_MIN_MS;
+    }
+#else
     if (dialog_state != DIALOG_IDLE || app_var.goto_poweroff_flag) {
         puts("[JD-MIC] wake ignored: busy\n");
         return;
     }
-#if XC_JOY_DUPLEX
-    begin_mic_network();
-#else
     if (xc_voice_record() < 0) {
         puts("[JD-MIC] capture start failed\n");
         dialog_ready();
@@ -263,7 +283,7 @@ static void begin_mic_network(void)
     native_cleanup = "not_created";
     dialog_state = DIALOG_NETWORK;
 #if XC_JOY_DUPLEX
-    puts("[JD-DUPLEX] CONNECTING wait for LISTENING\n");
+    puts("[JD-DUPLEX] PRECONNECT mic=off\n");
 #else
     printf("[JD-MIC] NETWORK source=live_mic packets=%u\n", xc_voice_packets());
 #endif
@@ -399,10 +419,25 @@ static void finish_probe(const char *reason)
 #endif
     if (app_var.goto_poweroff_flag) {
         dialog_state = DIALOG_OFF;
+#if XC_JOY_DUPLEX
+    } else {
+        dialog_state = DIALOG_IDLE;
+        retry_at = timer_get_ms();
+        retry_delay = retry_delay ? MIN(retry_delay * 2, RETRY_MAX_MS) : RETRY_MIN_MS;
+        if (http_error && !strcmp(http_error, "repeat_session")) {
+            /* Another device owns this botId. Only a new local wake may reclaim it. */
+            wake_pending = 0;
+            retry_on_wake_only = 1;
+            puts("[JD-DUPLEX] peer replaced session; waiting for wake\n");
+        } else {
+            printf("[JD-DUPLEX] PRECONNECT retry_ms=%u mic=off\n", retry_delay);
+        }
+#else
     } else if (xianchong_opus_play_busy()) {
         dialog_state = DIALOG_PLAYBACK;
     } else {
         dialog_ready();
+#endif
     }
 #endif
 }
@@ -1733,6 +1768,12 @@ static const char *accept_line(void)
 static void modem_tick(void *priv)
 {
 #if XC_JOY_LIVE_MIC
+#if XC_JOY_DUPLEX
+    if (wake_pending && timer_get_ms() - wake_at >= WAKE_WAIT_MS) {
+        wake_pending = 0;
+        puts("[JD-DUPLEX] wake expired; say wake word again\n");
+    }
+#endif
     if (dialog_state != DIALOG_NETWORK) {
         /* Drain unsolicited modem messages while the UART is not in a command
          * transaction, including any final OK from the previous close. */
@@ -1748,7 +1789,11 @@ static void modem_tick(void *priv)
 #endif
             sys_timer_del(probe_timer);
             uart_deinit(UART_NUM_1);
-#if !XC_JOY_DUPLEX
+#if XC_JOY_DUPLEX
+        } else if (dialog_state == DIALOG_IDLE && !retry_on_wake_only &&
+                   timer_get_ms() - retry_at >= retry_delay) {
+            begin_mic_network();
+#else
         } else if (dialog_state == DIALOG_CAPTURE) {
             int ready = xc_voice_ready();
             if (ready > 0) {
@@ -1758,9 +1803,9 @@ static void modem_tick(void *priv)
                 xc_voice_release();
                 dialog_ready();
             }
-#endif
         } else if (dialog_state == DIALOG_PLAYBACK && !xianchong_opus_play_busy()) {
             dialog_ready();
+#endif
         }
         return;
     }
@@ -1915,11 +1960,21 @@ static void modem_tick(void *priv)
 #if XC_JOY_DUPLEX
         if (voice_phase && ws_tx && !ws_tx->mic_started && !http_error && !http_peer_closed &&
             xc_ws_duplex_ready()) {
-            if (xc_duplex_mic_start() < 0) {
-                fail_http("duplex_mic_start");
-            } else {
-                ws_tx->mic_started = 1;
-                puts("[JD-DUPLEX] LISTENING speak now\n");
+            if (!ws_tx->standby_ready) {
+                ws_tx->standby_ready = 1;
+                puts("[JD-DUPLEX] STANDBY mic=off say wake word\n");
+            }
+            if (wake_pending) {
+                wake_pending = 0;
+                if (xc_duplex_mic_start() < 0) {
+                    fail_http("duplex_mic_start");
+                } else {
+                    ws_tx->mic_started = 1;
+                    retry_delay = 0;
+                    printf("[JD-DUPLEX] LISTENING speak now wake_ms=%u\n", timer_get_ms() - wake_at);
+                }
+            } else if (now - ws_tx->started >= RETRY_MAX_MS) {
+                retry_delay = 0;
             }
         }
 #endif
@@ -1929,8 +1984,8 @@ static void modem_tick(void *priv)
         }
         u32 exchange_timeout = WS_EXCHANGE_TIMEOUT_MS;
 #if XC_JOY_DUPLEX
-        if (ws_tx && ws_tx->mic_started) {
-            exchange_timeout = 0; /* An active session uses the WS peer heartbeat. */
+        if (ws_tx && ws_tx->standby_ready) {
+            exchange_timeout = 0; /* The peer heartbeat covers standby and live speech. */
         }
 #elif XC_JOY_LIVE_MIC
         if (voice_phase && ws_tx && !ws_tx->waiting_for_reply) {
@@ -2155,7 +2210,9 @@ static int modem_probe_init(void)
         return -1;
     }
     puts("[4G] BEGIN PC1=on UART1 TX=PB4 RX=PB5 115200 8N1\n");
-#if XC_JOY_LIVE_MIC
+#if XC_JOY_DUPLEX
+    begin_mic_network();
+#elif XC_JOY_LIVE_MIC
     dialog_ready();
 #endif
     return 0;

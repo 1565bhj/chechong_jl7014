@@ -11,7 +11,8 @@ int xc_ws_start(const char *bot_id, const char *token,
 int xc_ws_start_mic(const char *bot_id, const char *token,
                     int (*queue_tx)(const unsigned char *, unsigned));
 /* XC_JOY_DUPLEX keeps a single negotiated WSS for continuous cloud VAD.
- * Start capture once ready, then poll across round boundaries and TTS output. */
+ * Poll once ready for peer heartbeat even in standby. Local wake opens capture
+ * and enables dialogue audio across round boundaries and TTS output. */
 int xc_ws_start_duplex(const char *bot_id, const char *token,
                        int (*queue_tx)(const unsigned char *, unsigned));
 int xc_ws_duplex_ready(void);
