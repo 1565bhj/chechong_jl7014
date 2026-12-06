@@ -3,6 +3,9 @@
 
 #define XC_VOICE_FRAME_MS 20u
 #define XC_VOICE_PACKET_LIMIT 480u
+// BR28 quality 0 selects 16 kbit/s raw Opus for the live cellular uplink.
+#define XC_DUPLEX_OPUS_QUALITY 0u
+#define XC_DUPLEX_OPUS_BYTES (16000u * XC_VOICE_FRAME_MS / 8000u)
 
 // Called from app_core. A successful recording retains its raw 20 ms Opus
 // packets until release. Release also cancels capture or encoding in progress.
@@ -12,8 +15,8 @@ unsigned xc_voice_packets(void);
 unsigned xc_voice_packet(unsigned index, const unsigned char **data);
 void xc_voice_release(void);
 
-// app_core owns the live stream. Pull one complete 20 ms, 32 kbit/s raw Opus
-// packet. Returns 80 bytes, zero while waiting, or a negative value on error.
+// app_core owns the live stream. Returns XC_DUPLEX_OPUS_BYTES for one complete
+// frame, zero while waiting, or a negative value on error.
 int xc_duplex_mic_start(void);
 int xc_duplex_mic_active(void);
 int xc_duplex_mic_packet(unsigned char *dst, unsigned capacity);

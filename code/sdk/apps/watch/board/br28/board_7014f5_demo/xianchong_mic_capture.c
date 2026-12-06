@@ -121,9 +121,9 @@ static struct live_capture {
     const struct xc_opus_encoder_ops *encoder;
     struct xc_opus_encoder_io io;
     u8 *work;
-    u8 encoded[VOICE_PACKET_BYTES];
+    u8 encoded[XC_DUPLEX_OPUS_BYTES];
     unsigned packet_bytes;
-    u8 packets[LIVE_PACKET_SLOTS][VOICE_PACKET_BYTES];
+    u8 packets[LIVE_PACKET_SLOTS][XC_DUPLEX_OPUS_BYTES];
     unsigned produced, consumed, peak;
     u32 last_stats_ms;
 } *live;
@@ -287,8 +287,8 @@ static u16 live_pcm_in(void *priv, s16 *pcm, u16 count)
 static void live_packet_out(void *priv, u8 *packet, u16 bytes)
 {
     struct live_capture *s = live;
-    if (!packet || s->packet_bytes || bytes != VOICE_PACKET_BYTES) {
-        s->packet_bytes = VOICE_PACKET_BYTES + 1;
+    if (!packet || s->packet_bytes || bytes != XC_DUPLEX_OPUS_BYTES) {
+        s->packet_bytes = XC_DUPLEX_OPUS_BYTES + 1;
         return;
     }
     memcpy(s->encoded, packet, bytes);
@@ -304,12 +304,12 @@ static void live_encode_frame(struct live_capture *s)
     spin_lock(&rt_lock);
     unsigned used = s->produced - s->consumed;
     if (!rt.error) {
-        if (result || s->pcm_read != XC_OPUS_FRAME || s->packet_bytes != VOICE_PACKET_BYTES) {
+        if (result || s->pcm_read != XC_OPUS_FRAME || s->packet_bytes != XC_DUPLEX_OPUS_BYTES) {
             rt.error = "opus_frame";
         } else if (used == LIVE_PACKET_SLOTS) {
             rt.error = "opus_queue_full";
         } else {
-            memcpy(s->packets[s->produced % LIVE_PACKET_SLOTS], s->encoded, VOICE_PACKET_BYTES);
+            memcpy(s->packets[s->produced % LIVE_PACKET_SLOTS], s->encoded, XC_DUPLEX_OPUS_BYTES);
             s->produced++;
             s->peak = MAX(s->peak, used + 1);
         }
@@ -604,7 +604,7 @@ static int start_live_encoder(struct live_capture *s)
     s->io.priv = s;
     s->io.input = live_pcm_in;
     s->io.output = live_packet_out;
-    return s->encoder->open(s->work, &s->io, 1, XC_OPUS_RATE) ? -1 : 0;
+    return s->encoder->open(s->work, &s->io, XC_DUPLEX_OPUS_QUALITY, XC_OPUS_RATE) ? -1 : 0;
 }
 
 // The fixed-window tests and the duplex stream use the same ADC, AEC
@@ -700,13 +700,13 @@ int xc_duplex_mic_start(void)
     collecting = 1;
     spin_unlock(&rt_lock);
     printf("[JD-MIC] LIVE_START rate=%u frame_ms=%u packet_bytes=%u\n",
-           MIC_RATE, XC_VOICE_FRAME_MS, VOICE_PACKET_BYTES);
+           MIC_RATE, XC_VOICE_FRAME_MS, XC_DUPLEX_OPUS_BYTES);
     return 0;
 }
 
 int xc_duplex_mic_packet(u8 *dst, unsigned capacity)
 {
-    if (!dst || capacity < VOICE_PACKET_BYTES || !xc_duplex_mic_active()) {
+    if (!dst || capacity < XC_DUPLEX_OPUS_BYTES || !xc_duplex_mic_active()) {
         return -1;
     }
     spin_lock(&rt_lock);
@@ -718,9 +718,9 @@ int xc_duplex_mic_packet(u8 *dst, unsigned capacity)
     if (rt.error) {
         result = -1;
     } else if (live->consumed != live->produced) {
-        memcpy(dst, live->packets[live->consumed % LIVE_PACKET_SLOTS], VOICE_PACKET_BYTES);
+        memcpy(dst, live->packets[live->consumed % LIVE_PACKET_SLOTS], XC_DUPLEX_OPUS_BYTES);
         live->consumed++;
-        result = VOICE_PACKET_BYTES;
+        result = XC_DUPLEX_OPUS_BYTES;
     }
     if (now - live->last_stats_ms >= 10000u) {
         live->last_stats_ms = now;

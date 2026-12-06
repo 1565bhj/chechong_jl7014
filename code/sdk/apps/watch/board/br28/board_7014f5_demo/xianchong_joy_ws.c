@@ -14,7 +14,8 @@
 enum { WAIT_HTTP, WAIT_DEFAULT, WAIT_UPDATE, UPLOAD, WAIT_REPLY, COMPLETE };
 enum { FIXED_QUESTION, RECORDED_MIC, DUPLEX_MIC };
 enum { MESSAGE_MAX = 4096, REQUEST_MAX = 3072, CONTROL_MAX = 125, PING_INTERVAL_MS = 30000 };
-enum { DUPLEX_OPUS_BYTES = 80, DUPLEX_FRAME_BYTES = 6 + DUPLEX_OPUS_BYTES, DUPLEX_BATCH = 6 };
+enum { DUPLEX_FRAME_BYTES = 6 + XC_DUPLEX_OPUS_BYTES, DUPLEX_BATCH = 6 };
+_Static_assert(XC_DUPLEX_OPUS_BYTES < 126, "live frames use short WebSocket lengths");
 _Static_assert(sizeof(xc_joy_question[0]) <= XC_VOICE_PACKET_LIMIT, "fixed Opus packet exceeds upload buffer");
 struct joy_ws {
     int (*send)(const unsigned char *, unsigned);
@@ -32,7 +33,8 @@ struct joy_ws {
 #endif
     char round_id[96];
     /* Poll may run halfway through an incoming WebSocket message. */
-    unsigned char upload[DUPLEX_BATCH * DUPLEX_FRAME_BYTES]; /* also holds one manual-mode frame */
+    /* Manual-mode callers may supply a full 480-byte packet. */
+    unsigned char upload[8 + XC_VOICE_PACKET_LIMIT];
     char message[MESSAGE_MAX + 1];
 };
 static struct joy_ws *ws;
@@ -350,7 +352,7 @@ static int send_question_event(int ping)
  * The remote peer receives one independently masked 20 ms Opus packet per frame. */
 static int poll_duplex(unsigned now_ms)
 {
-    _Static_assert(8 + XC_VOICE_PACKET_LIMIT <= sizeof(ws->upload), "manual upload buffer too small");
+    _Static_assert(DUPLEX_BATCH * DUPLEX_FRAME_BYTES <= sizeof(ws->upload), "live upload buffer too small");
     if (!ws->clock_started) {
         ws->heartbeat_ms = ws->last_tx_ms = now_ms;
         ws->clock_started = 1;
@@ -372,16 +374,16 @@ static int poll_duplex(unsigned now_ms)
     unsigned count = 0;
     for (; count < DUPLEX_BATCH; ++count) {
         unsigned char *frame = ws->upload + count * DUPLEX_FRAME_BYTES;
-        int bytes = xc_duplex_mic_packet(frame + 6, DUPLEX_OPUS_BYTES);
+        int bytes = xc_duplex_mic_packet(frame + 6, XC_DUPLEX_OPUS_BYTES);
         if (!bytes) {
             break;
         }
-        if (bytes != DUPLEX_OPUS_BYTES) {
+        if (bytes != XC_DUPLEX_OPUS_BYTES) {
             return fail("duplex_mic_packet");
         }
         frame[0] = 0x82;
-        frame[1] = 0x80 | DUPLEX_OPUS_BYTES;
-        mask_payload(frame + 2, DUPLEX_OPUS_BYTES);
+        frame[1] = 0x80 | XC_DUPLEX_OPUS_BYTES;
+        mask_payload(frame + 2, XC_DUPLEX_OPUS_BYTES);
     }
     if (count) {
         if (ws->send(ws->upload, count * DUPLEX_FRAME_BYTES)) {
