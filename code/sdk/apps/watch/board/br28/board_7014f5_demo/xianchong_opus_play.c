@@ -109,6 +109,8 @@ struct opus_playback {
     struct audio_mixer_ch channel;
     u32 *work;
     u32 last_write_ms, index;
+    u32 empty_since_ms, empty_max_ms, empty_40ms;
+    u32 last_tick_ms, tick_gap_max_ms;
     u16 timer, offset, peak;
     struct reply_buffer audio;
     enum play_mode mode;
@@ -141,6 +143,10 @@ static void finish(const char *result)
     }
     printf("[OPUS-PLAY] END result=%s packets=%u samples=%u peak=%u source=%s\n",
            result, (unsigned)p->index, (unsigned)p->index * FRAME_SAMPLES, (unsigned)p->peak, p->source);
+    if (p->mode != PLAY_SAMPLE && p->index) {
+        printf("[OPUS-PLAY] TIMING empty_40ms=%u empty_max_ms=%u tick_gap_max_ms=%u\n",
+               (unsigned)p->empty_40ms, (unsigned)p->empty_max_ms, (unsigned)p->tick_gap_max_ms);
+    }
     free_blocks(p->audio.first);
     free(p->work);
     free(p);
@@ -177,9 +183,20 @@ static void play_tick(void *priv)
         return;
     }
     u32 now = timer_get_ms();
+    /* Ignore the first callback and the timer ticks used only for final drain. */
+    if (p->index && (p->index < p->audio.count || p->offset < sizeof(p->pcm))) {
+        u32 gap = now - p->last_tick_ms;
+        if (gap > p->tick_gap_max_ms) {
+            p->tick_gap_max_ms = gap;
+        }
+    }
+    p->last_tick_ms = now;
     if (p->index == p->audio.count && p->offset == sizeof(p->pcm)) {
         if (p->mode == STREAM_REPLY) {
-            p->waiting_for_packet = 1;
+            if (!p->waiting_for_packet) {
+                p->waiting_for_packet = 1;
+                p->empty_since_ms = now;
+            }
             return;
         }
         /* Allow the mixer and hardware FIFO to finish playing the last block. */
@@ -348,6 +365,17 @@ int xc_reply_append(const unsigned char *packet, unsigned bytes)
         queue->last = block;
     }
     memcpy(queue->last->data + slot * bytes, packet, bytes);
+    /* Only a subsequent packet proves this was a mid-reply wait. COMPLETE or
+     * interruption after the last packet should not count as a network gap. */
+    if (playing && playing->waiting_for_packet && queue->count == playing->index) {
+        u32 wait = timer_get_ms() - playing->empty_since_ms;
+        if (wait >= 40) {
+            ++playing->empty_40ms;
+        }
+        if (wait > playing->empty_max_ms) {
+            playing->empty_max_ms = wait;
+        }
+    }
     queue->count++;
 #if XC_JOY_LIVE_MIC
     if (queue->count == 1) {
