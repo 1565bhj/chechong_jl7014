@@ -312,6 +312,7 @@ s32 uart_set_baudrate(uart_dev uart_num, u32 baud_rate)
         ret = b3_baud;
     }
 
+    uart_context[uart_num]->uart_config.baud_rate = baud_rate;
     uart_refresh_otcnt(uart_num);
 
     uart->CON0 |= (UART_TX_EN | UART_RX_EN);
