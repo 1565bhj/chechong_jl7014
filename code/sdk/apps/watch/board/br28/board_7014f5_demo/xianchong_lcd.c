@@ -4,6 +4,7 @@
 #include "system/includes.h"
 #include "asm/gpio.h"
 #include "asm/spi.h"
+#include "asm/timer.h"
 #include "xianchong_lcd.h"
 
 enum { WIDTH = 240, HEIGHT = 296, ROWS_PER_TICK = 4, DRAW_PERIOD_MS = 10 };
@@ -53,6 +54,8 @@ static enum lcd_frame frame;
 static u16 next_row;
 static u16 timer_id;
 static u8 spi_is_open;
+static u32 wait_start_ms;
+static u16 wait_ms;
 
 /* The caller holds CS low through the command and all of its data. */
 static int send_command(u8 cmd, const u8 *data, unsigned count)
@@ -145,9 +148,11 @@ void xianchong_lcd_stop(void)
 
 static void lcd_tick(void *priv)
 {
-    unsigned delay = 0;
+    u16 delay = DRAW_PERIOD_MS;
     int err = 0;
-    if (!timer_id) {
+    /* A periodic callback may already be queued. Measure from the last
+     * completed operation, including across the millisecond counter wrap. */
+    if (!timer_id || (u32)(timer_get_ms() - wait_start_ms) < wait_ms) {
         return;
     }
     if (phase != RELEASE_RESET) {
@@ -175,7 +180,6 @@ static void lcd_tick(void *priv)
         delay = 20;
         break;
     case DRAW:
-        delay = next_row == 0 ? DRAW_PERIOD_MS : 0;
         err = draw_rows();
         break;
     }
@@ -198,9 +202,8 @@ static void lcd_tick(void *priv)
         next_row = 0;
         delay = 1500;
     }
-    if (delay) {
-        sys_timer_modify(timer_id, delay);
-    }
+    wait_start_ms = timer_get_ms();
+    wait_ms = delay;
 }
 
 void xianchong_lcd_start(void)
@@ -220,7 +223,9 @@ void xianchong_lcd_start(void)
     phase = RELEASE_RESET;
     frame = RED;
     next_row = 0;
-    timer_id = sys_timer_add(NULL, lcd_tick, 50);
+    wait_start_ms = timer_get_ms();
+    wait_ms = 50;
+    timer_id = sys_timer_add(NULL, lcd_tick, DRAW_PERIOD_MS);
     if (!timer_id) {
         puts("[LCD] timer allocation failed\n");
         xianchong_lcd_stop();
