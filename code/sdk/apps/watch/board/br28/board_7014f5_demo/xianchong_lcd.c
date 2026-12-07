@@ -8,6 +8,8 @@
 #include "xianchong_lcd.h"
 
 enum { WIDTH = 240, HEIGHT = 296, ROWS_PER_TICK = 4, DRAW_PERIOD_MS = 10 };
+/* V1.1 viewed with the FPC at the bottom: reverse columns and select BGR. */
+enum { PANEL_MADCTL = (1 << 6) | (1 << 3) };
 enum lcd_phase { RELEASE_RESET, WAKE_PANEL, CONFIGURE_PANEL, DISPLAY_ON, DRAW };
 enum lcd_frame { RED, GREEN, BLUE, CHART };
 
@@ -42,7 +44,7 @@ static const struct {
     {0xbe, 1, {0x00}},
     {0xde, 1, {0x00}},
     {0x35, 1, {0x00}},             /* TE output; this test does not wait for TE */
-    {0x36, 1, {0x00}},             /* portrait, unmirrored, RGB */
+    {0x36, 1, {PANEL_MADCTL}},
     {0x3a, 1, {0x05}},             /* RGB565 */
 };
 
@@ -231,6 +233,6 @@ void xianchong_lcd_start(void)
         xianchong_lcd_stop();
         return;
     }
-    puts("[LCD] JD9853 240x296 SPI1 4MHz\n");
+    printf("[LCD] JD9853 240x296 SPI1 4MHz MADCTL=0x%02x\n", (unsigned)PANEL_MADCTL);
 }
 #endif
