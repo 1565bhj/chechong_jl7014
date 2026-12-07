@@ -1280,13 +1280,13 @@ void board_init()
 #ifdef CONFIG_BOARD_XIANCHONG
     xianchong_power_key_input();
     if (is_wakeup_source(PWR_WK_REASON_EDGE_INDEX3)) {
-        puts("[XC] wake on S4/PB1 falling edge\n");
+        puts("[XC] wake on S4/PB2 falling edge\n");
     }
     while (!xianchong_s4_boot_held()) {
         puts("[XC] S4 idle or short press; entering soft off\n");
         power_set_soft_poweroff();
     }
-    puts("[XC] S4 held 2 s; starting\n");
+    puts("[XC] S4 held 2 s; starting (V1.1 PB2)\n");
 #endif
     //adc_vbg_init();
     adc_init();
@@ -1585,7 +1585,7 @@ void board_set_soft_poweroff(void)
 	}
 #endif
 #ifdef CONFIG_BOARD_XIANCHONG
-    /* R6 turns Q3 off when PC0 floats. A strapped PWR_HOLD may stay high. */
+    /* R6 pulls Q3's base low when PC0 releases PWR_HOLD; R10 then turns Q4 off. */
     gpio_set_pull_up(TCFG_POWER_HOLD_PORT, 0);
     gpio_set_pull_down(TCFG_POWER_HOLD_PORT, 0);
     gpio_set_direction(TCFG_POWER_HOLD_PORT, 1);

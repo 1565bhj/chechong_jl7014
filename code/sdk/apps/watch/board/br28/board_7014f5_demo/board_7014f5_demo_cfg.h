@@ -1609,7 +1609,7 @@ DAC硬件上的连接方式,可选的配置：
 
 #ifdef CONFIG_BOARD_XIANCHONG
 #define TCFG_POWER_HOLD_PORT                IO_PORTC_00
-#define TCFG_POWER_KEY_PORT                 IO_PORTB_01
+#define TCFG_POWER_KEY_PORT                 IO_PORTB_02  // V1.1 U1 pin 10, net still labelled PB1/ADKEY
 #define TCFG_POWER_KEY_DEBOUNCE_MS          40
 #define TCFG_POWER_KEY_HOLD_MS              2000
 #define TCFG_ASR_UART_RX_PORT               IO_PORTA_06
