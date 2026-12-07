@@ -8,8 +8,8 @@
 #include "xianchong_lcd.h"
 
 enum { WIDTH = 240, HEIGHT = 296, ROWS_PER_TICK = 4, DRAW_PERIOD_MS = 10 };
-/* V1.1 viewed with the FPC at the bottom: reverse columns and select BGR. */
-enum { PANEL_MADCTL = (1 << 6) | (1 << 3) };
+/* Use the controller setting from the photographed V1.1 bring-up build. */
+enum { PANEL_MADCTL = 0x00 };
 enum lcd_phase { RELEASE_RESET, WAKE_PANEL, CONFIGURE_PANEL, DISPLAY_ON, DRAW };
 enum lcd_frame { RED, GREEN, BLUE, CHART };
 
@@ -91,6 +91,16 @@ static int configure_panel(void)
     return err ? err : send_command(0x11, NULL, 0);
 }
 
+/* With the FPC at the bottom, the first pixel on the wire appears at the
+ * right edge and the panel interprets its high five bits as blue. */
+static void store_panel_pixel(unsigned x, u16 rgb565)
+{
+    unsigned offset = (WIDTH - 1 - x) * 2;
+    u16 bgr565 = ((rgb565 & 0x001f) << 11) | (rgb565 & 0x07e0) | (rgb565 >> 11);
+    line[offset] = bgr565 >> 8;
+    line[offset + 1] = bgr565 & 0xff;
+}
+
 static void make_line(u16 y)
 {
     for (unsigned x = 0; x < WIDTH; ++x) {
@@ -101,11 +111,13 @@ static void make_line(u16 y)
             pixel = 0xffff;       /* two-pixel outline */
         } else if (x >= 18 && x < 44 && y >= 18 && y < 50 && (x < 24 || y >= 44)) {
             pixel = 0xffff;       /* upright L in the top left */
+        } else if (x >= WIDTH / 2 - 6 && x < WIDTH / 2 + 6 &&
+                   y >= HEIGHT / 2 - 6 && y < HEIGHT / 2 + 6) {
+            pixel = 0x0000;       /* visible revision mark in the green band */
         } else {
             pixel = colors[x / (WIDTH / 3)];
         }
-        line[2 * x] = pixel >> 8;
-        line[2 * x + 1] = pixel & 0xff;
+        store_panel_pixel(x, pixel);
     }
 }
 
@@ -233,6 +245,7 @@ void xianchong_lcd_start(void)
         xianchong_lcd_stop();
         return;
     }
-    printf("[LCD] JD9853 240x296 SPI1 4MHz MADCTL=0x%02x\n", (unsigned)PANEL_MADCTL);
+    printf("[LCD] JD9853 240x296 SPI1 4MHz MADCTL=0x%02x pixel-map=xflip+bgr565\n",
+           (unsigned)PANEL_MADCTL);
 }
 #endif
