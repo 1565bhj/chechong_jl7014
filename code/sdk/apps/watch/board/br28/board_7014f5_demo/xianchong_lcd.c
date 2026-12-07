@@ -91,16 +91,6 @@ static int configure_panel(void)
     return err ? err : send_command(0x11, NULL, 0);
 }
 
-/* With the FPC at the bottom, the first pixel on the wire appears at the
- * right edge and the panel interprets its high five bits as blue. */
-static void store_panel_pixel(unsigned x, u16 rgb565)
-{
-    unsigned offset = (WIDTH - 1 - x) * 2;
-    u16 bgr565 = ((rgb565 & 0x001f) << 11) | (rgb565 & 0x07e0) | (rgb565 >> 11);
-    line[offset] = bgr565 >> 8;
-    line[offset + 1] = bgr565 & 0xff;
-}
-
 static void make_line(u16 y)
 {
     for (unsigned x = 0; x < WIDTH; ++x) {
@@ -111,14 +101,20 @@ static void make_line(u16 y)
             pixel = 0xffff;       /* two-pixel outline */
         } else if (x >= 18 && x < 44 && y >= 18 && y < 50 && (x < 24 || y >= 44)) {
             pixel = 0xffff;       /* upright L in the top left */
-        } else if (x >= WIDTH / 2 - 6 && x < WIDTH / 2 + 6 &&
-                   y >= HEIGHT / 2 - 6 && y < HEIGHT / 2 + 6) {
-            pixel = 0x0000;       /* visible revision mark in the green band */
+        } else if (y >= HEIGHT / 2 - 6 && y < HEIGHT / 2 + 6 &&
+                   ((x >= 100 && x < 112) || (x >= 128 && x < 140))) {
+            pixel = 0x0000;       /* two revision marks in the green band */
         } else {
             pixel = colors[x / (WIDTH / 3)];
         }
-        store_panel_pixel(x, pixel);
+        line[2 * x] = pixel >> 8;
+        line[2 * x + 1] = pixel & 0xff;
     }
+}
+
+static unsigned line_word(unsigned x)
+{
+    return ((unsigned)line[2 * x] << 8) | line[2 * x + 1];
 }
 
 static int draw_rows(void)
@@ -136,6 +132,11 @@ static int draw_rows(void)
         int sent = spi_dma_send(SPI1, line, sizeof(line));
         if (sent != sizeof(line)) {
             return sent < 0 ? sent : -1;
+        }
+        /* Sample the actual DMA buffer once per frame, across the L stem. */
+        if (next_row == 30) {
+            printf("[LCD] %s row30 x20/120/219=%04x/%04x/%04x\n", frame_names[frame],
+                   line_word(20), line_word(120), line_word(219));
         }
     }
     return err;
@@ -245,7 +246,7 @@ void xianchong_lcd_start(void)
         xianchong_lcd_stop();
         return;
     }
-    printf("[LCD] JD9853 240x296 SPI1 4MHz MADCTL=0x%02x pixel-map=xflip+bgr565\n",
+    printf("[LCD] JD9853 240x296 SPI1 4MHz MADCTL=0x%02x pixel-map=direct-rgb565\n",
            (unsigned)PANEL_MADCTL);
 }
 #endif
