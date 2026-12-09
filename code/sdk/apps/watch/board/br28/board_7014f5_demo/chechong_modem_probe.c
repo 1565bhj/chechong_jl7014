@@ -16,6 +16,7 @@
 #include "chechong_dialog.h"
 #include "chechong_voice_input.h"
 #endif
+#include "tone_player.h" 
 
 // U3 main UART0 is on the 1.8 V side of Q1/Q8. JL UART0 and UART2
 // are already used by the log and the wake-word chip respectively.
@@ -212,6 +213,7 @@ static unsigned http_status, http_header_bytes, http_total, http_line_bytes;
 static char http_status_prefix[13];
 static u8 http_cr, http_colon;
 static unsigned socket_write_length;
+static u8 server_tone_done = 0;
 #if CC_JOY_DEVICE_AUTH
 enum { WS_QUEUE_BYTES = 4096, WS_EXCHANGE_TIMEOUT_MS = 45000, MIC_UPLOAD_TIMEOUT_MS = 120000 };
 struct ws_transport {
@@ -2099,6 +2101,11 @@ static void modem_tick(void *priv)
                 ws_tx->standby_ready = 1;
                 if (!buffered_wake) {
                     puts("[JD-DUPLEX] STANDBY mic=off say wake word\n");
+                }
+                if (!server_tone_done) {
+                    server_tone_done = 1;
+                    int tone_rc = tone_play_by_path(TONE_RES_ROOT_PATH"tone/serve_conn.*", 1);
+                    printf("[TONE] tone/serve_conn rc=%d\n", tone_rc);
                 }
             }
             if (wake_pending) {
