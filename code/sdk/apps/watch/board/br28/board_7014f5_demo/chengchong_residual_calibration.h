@@ -2,10 +2,10 @@
  * MIC0 WAV SHA-256: 8b8046041cc84270f7180997eddf55bd48552ede8382eb3d4c482b6566cef733
  * PG8 WAV SHA-256:  b4848f5a5aa0c07d1cc80b8ab98c2216e63fde48cb32444cb99662b63252c258
  */
-#ifndef XIANCHONG_RESIDUAL_CALIBRATION_H
-#define XIANCHONG_RESIDUAL_CALIBRATION_H
+#ifndef CHENGCHONG_RESIDUAL_CALIBRATION_H
+#define CHENGCHONG_RESIDUAL_CALIBRATION_H
 
-static const float xc_echo_ratio[257] = {
+static const float cc_echo_ratio[257] = {
     0.00000000e+00f, 0.00000000e+00f, 0.00000000e+00f, 0.00000000e+00f, 0.00000000e+00f,
     0.00000000e+00f, 0.00000000e+00f, 3.95478755e-02f, 1.47536784e-01f, 4.45455998e-01f,
     9.84150350e-01f, 9.77208495e-01f, 0.00000000e+00f, 2.45771650e-02f, 1.89144805e-01f,
@@ -60,7 +60,7 @@ static const float xc_echo_ratio[257] = {
     3.74604821e-01f, 3.86616319e-01f,
 };
 
-static const float xc_mic_floor[257] = {
+static const float cc_mic_floor[257] = {
     9.06277280e+07f, 1.64889376e+08f, 2.01673056e+08f, 1.88093584e+08f, 1.52295456e+08f,
     1.30409760e+08f, 1.38959120e+08f, 1.44737744e+08f, 1.37497648e+08f, 1.08000984e+08f,
     7.72957760e+07f, 5.70691160e+07f, 5.30652720e+07f, 5.59291000e+07f, 5.56179240e+07f,
@@ -115,7 +115,7 @@ static const float xc_mic_floor[257] = {
     4.92881348e+03f, 3.54653760e+03f,
 };
 
-static const float xc_ref_floor[257] = {
+static const float cc_ref_floor[257] = {
     1.03402012e+04f, 8.23161426e+03f, 5.06531885e+03f, 1.32266687e+03f, 5.02759735e+02f,
     1.97622986e+02f, 1.66881973e+02f, 1.49641479e+02f, 1.31433594e+02f, 1.12277275e+02f,
     1.00941124e+02f, 9.71069107e+01f, 1.00233223e+02f, 1.04450310e+02f, 1.03452362e+02f,

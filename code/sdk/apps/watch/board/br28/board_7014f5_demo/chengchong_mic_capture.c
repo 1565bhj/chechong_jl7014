@@ -1,6 +1,6 @@
 #include "app_config.h"
 
-#ifdef CONFIG_BOARD_XIANCHONG
+#ifdef CONFIG_BOARD_CHENGCHONG
 #include "system/includes.h"
 #include "asm/timer.h"
 #include "app_main.h"
@@ -8,14 +8,14 @@
 #include "audio_dec/audio_dec_bt.h"
 #include "aec_user.h"
 #include "tone_player.h"
-#include "xianchong_mic_capture.h"
-#include "xianchong_voice_input.h"
-#include "xianchong_opus_encode.h"
-#include "xianchong_opus_play.h"
-#include "xianchong_residual_echo.h"
-#include "xianchong_rt_clock.h"
-#include "xianchong_rt_cpu_clock.h"
-#include "xianchong_rt_playback.h"
+#include "chengchong_mic_capture.h"
+#include "chengchong_voice_input.h"
+#include "chengchong_opus_encode.h"
+#include "chengchong_opus_play.h"
+#include "chengchong_residual_echo.h"
+#include "chengchong_rt_clock.h"
+#include "chengchong_rt_cpu_clock.h"
+#include "chengchong_rt_playback.h"
 
 #define MIC_RATE           16000u
 #define TONE_LEAD_MS         400u
@@ -44,12 +44,12 @@ static const char *const case_names[] = { "play_only", "double_talk", "near_only
 // The first two recordings after the self-test are for near and far speech.
 static enum test_case scenario = NEAR_ONLY;
 
-#define RT_BLOCK       XIANCHONG_AEC_FRAME_SAMPLES
+#define RT_BLOCK       CHENGCHONG_AEC_FRAME_SAMPLES
 #define RT_BLOCKS      (MIC_FRAMES / RT_BLOCK)
 #define RT_FIFO_BLOCKS 4u
 #define LIVE_FIFO_BLOCKS 16u
 #define BLOCK_US       (RT_BLOCK * 1000000u / MIC_RATE)
-#define HOP_US         (XC_RESIDUAL_HOP * 1000000u / MIC_RATE)
+#define HOP_US         (CC_RESIDUAL_HOP * 1000000u / MIC_RATE)
 
 struct export_frame {
     s16 v4;
@@ -102,35 +102,35 @@ struct slow_block {
     struct processing_times processing;
 };
 _Static_assert(sizeof(struct export_frame) == 4 && MIC_FRAMES % RT_BLOCK == 0 &&
-               RT_BLOCK == XC_RESIDUAL_HOP * 2 && XC_RESIDUAL_DELAY % XC_RESIDUAL_HOP == 0,
+               RT_BLOCK == CC_RESIDUAL_HOP * 2 && CC_RESIDUAL_DELAY % CC_RESIDUAL_HOP == 0,
                "real-time block and delay alignment");
 
 enum capture_phase { IDLE, SELF_TEST, WARMING, RECORDING, REPORTING, COMPARING_AGC, EXPORTING, ENCODING_OPUS, DUPLEX };
 static enum capture_phase phase;
 static u8 opus_capture_done;
-#define VOICE_PACKETS (MIC_FRAMES / XC_OPUS_FRAME)
+#define VOICE_PACKETS (MIC_FRAMES / CC_OPUS_FRAME)
 #define VOICE_PACKET_BYTES 80u // SDK quality 1, 32 kbit/s CBR, 20 ms per packet.
 #define LIVE_PACKET_SLOTS 64u
 #define CONNECT_PACKET_SLOTS 512u
-#define LIVE_REF_HOPS (XC_RESIDUAL_DELAY / XC_RESIDUAL_HOP)
-_Static_assert(XC_OPUS_FRAME == 2 * AGC_FRAME && LIVE_REF_HOPS > 0, "live AGC and Opus alignment");
+#define LIVE_REF_HOPS (CC_RESIDUAL_DELAY / CC_RESIDUAL_HOP)
+_Static_assert(CC_OPUS_FRAME == 2 * AGC_FRAME && LIVE_REF_HOPS > 0, "live AGC and Opus alignment");
 static struct live_capture {
-    s16 delayed_ref[LIVE_REF_HOPS][XC_RESIDUAL_HOP];
+    s16 delayed_ref[LIVE_REF_HOPS][CC_RESIDUAL_HOP];
     unsigned ref_index, warm_hops;
-    s16 ref[AGC_FRAME], v4[AGC_FRAME], pcm[XC_OPUS_FRAME];
+    s16 ref[AGC_FRAME], v4[AGC_FRAME], pcm[CC_OPUS_FRAME];
     unsigned agc_used, pcm_used, pcm_read;
-    const struct xc_opus_encoder_ops *encoder;
-    struct xc_opus_encoder_io io;
+    const struct cc_opus_encoder_ops *encoder;
+    struct cc_opus_encoder_io io;
     u8 *work;
-    u8 encoded[XC_DUPLEX_OPUS_BYTES];
+    u8 encoded[CC_DUPLEX_OPUS_BYTES];
     unsigned packet_bytes;
-    u8 packets[LIVE_PACKET_SLOTS][XC_DUPLEX_OPUS_BYTES];
-    u8 (*connect_packets)[XC_DUPLEX_OPUS_BYTES];
+    u8 packets[LIVE_PACKET_SLOTS][CC_DUPLEX_OPUS_BYTES];
+    u8 (*connect_packets)[CC_DUPLEX_OPUS_BYTES];
     unsigned produced, consumed, peak;
     u32 last_stats_ms;
 } *live;
-_Static_assert(XC_OPUS_FRAME * 1000u == MIC_RATE * XC_VOICE_FRAME_MS &&
-               XC_VOICE_PACKET_LIMIT == XC_OPUS_PACKET_LIMIT && MIC_FRAMES % XC_OPUS_FRAME == 0,
+_Static_assert(CC_OPUS_FRAME * 1000u == MIC_RATE * CC_VOICE_FRAME_MS &&
+               CC_VOICE_PACKET_LIMIT == CC_OPUS_PACKET_LIMIT && MIC_FRAMES % CC_OPUS_FRAME == 0,
                "voice recording and transport Opus format");
 static struct {
     enum { VOICE_IDLE, VOICE_RECORDING, VOICE_READY } state;
@@ -144,7 +144,7 @@ static u16 timer_id;
 static struct audio_adc_output_hdl output;
 static u32 tone_request_frame, tone_end_frame;
 static u8 tone_interrupted;
-static struct xc_rt_playback_stats playback;
+static struct cc_rt_playback_stats playback;
 static struct export_frame *samples;
 static void *residual_state;
 static struct adc_block *fifo;
@@ -208,13 +208,13 @@ static struct {
         unsigned changed, converged_blocks;
     } window;
 } test;
-_Static_assert(XIANCHONG_AEC_FRAME_SAMPLES % TEST_DELAY == 0, "echo delay ring");
+_Static_assert(CHENGCHONG_AEC_FRAME_SAMPLES % TEST_DELAY == 0, "echo delay ring");
 
 // The playback probe is armed after the first ADC block and disarmed before
 // the next session. Its event times use that first block as time zero.
-u32 xc_rt_capture_time_us(void)
+u32 cc_rt_capture_time_us(void)
 {
-    return xc_rt_clock_us() - rt.first_us;
+    return cc_rt_clock_us() - rt.first_us;
 }
 
 static unsigned captured_frames(void)
@@ -234,12 +234,12 @@ static void mic_input(void *priv, s16 *data, int len)
         if (!data || len != RT_BLOCK * sizeof(s16)) {
             rt.error = "invalid_adc_block";
         } else {
-            u32 now = xc_rt_clock_us();
+            u32 now = cc_rt_clock_us();
             if (!rt.received) {
                 rt.first_us = now;
                 rt.first_ms = timer_get_ms();
             } else {
-                u32 gap = xc_rt_elapsed_us(rt.last_us, now);
+                u32 gap = cc_rt_elapsed_us(rt.last_us, now);
                 rt.max_adc_gap_us = MAX(rt.max_adc_gap_us, gap);
                 rt.long_gaps += gap > BLOCK_US + BLOCK_US / 2;
             }
@@ -278,7 +278,7 @@ static void mic_input(void *priv, s16 *data, int len)
 static u16 live_pcm_in(void *priv, s16 *pcm, u16 count)
 {
     struct live_capture *s = live;
-    if (count > XC_OPUS_FRAME - s->pcm_read) {
+    if (count > CC_OPUS_FRAME - s->pcm_read) {
         return 0;
     }
     memcpy(pcm, s->pcm + s->pcm_read, count * sizeof(*pcm));
@@ -289,8 +289,8 @@ static u16 live_pcm_in(void *priv, s16 *pcm, u16 count)
 static void live_packet_out(void *priv, u8 *packet, u16 bytes)
 {
     struct live_capture *s = live;
-    if (!packet || s->packet_bytes || bytes != XC_DUPLEX_OPUS_BYTES) {
-        s->packet_bytes = XC_DUPLEX_OPUS_BYTES + 1;
+    if (!packet || s->packet_bytes || bytes != CC_DUPLEX_OPUS_BYTES) {
+        s->packet_bytes = CC_DUPLEX_OPUS_BYTES + 1;
         return;
     }
     memcpy(s->encoded, packet, bytes);
@@ -306,14 +306,14 @@ static void live_encode_frame(struct live_capture *s)
     spin_lock(&rt_lock);
     unsigned used = s->produced - s->consumed;
     if (!rt.error) {
-        if (result || s->pcm_read != XC_OPUS_FRAME || s->packet_bytes != XC_DUPLEX_OPUS_BYTES) {
+        if (result || s->pcm_read != CC_OPUS_FRAME || s->packet_bytes != CC_DUPLEX_OPUS_BYTES) {
             rt.error = "opus_frame";
         } else if (used == (s->connect_packets ? CONNECT_PACKET_SLOTS : LIVE_PACKET_SLOTS)) {
             rt.error = "opus_queue_full";
         } else {
             u8 *slot = s->connect_packets ? s->connect_packets[s->produced % CONNECT_PACKET_SLOTS] :
                                             s->packets[s->produced % LIVE_PACKET_SLOTS];
-            memcpy(slot, s->encoded, XC_DUPLEX_OPUS_BYTES);
+            memcpy(slot, s->encoded, CC_DUPLEX_OPUS_BYTES);
             s->produced++;
             s->peak = MAX(s->peak, used + 1);
         }
@@ -330,8 +330,8 @@ static void live_agc_hop(struct live_capture *s, const s16 *v4, const s16 *ref)
         s->warm_hops++;
     } else {
         unsigned pos = 0;
-        while (pos < XC_RESIDUAL_HOP) {
-            unsigned count = MIN(AGC_FRAME - s->agc_used, XC_RESIDUAL_HOP - pos);
+        while (pos < CC_RESIDUAL_HOP) {
+            unsigned count = MIN(AGC_FRAME - s->agc_used, CC_RESIDUAL_HOP - pos);
             memcpy(s->ref + s->agc_used, old_ref + pos, count * sizeof(s16));
             memcpy(s->v4 + s->agc_used, v4 + pos, count * sizeof(s16));
             pos += count;
@@ -340,22 +340,22 @@ static void live_agc_hop(struct live_capture *s, const s16 *v4, const s16 *ref)
                 agc_adv_Process(agc_state, s->ref, s->v4, s->pcm + s->pcm_used, AGC_FRAME);
                 s->agc_used = 0;
                 s->pcm_used += AGC_FRAME;
-                if (s->pcm_used == XC_OPUS_FRAME) {
+                if (s->pcm_used == CC_OPUS_FRAME) {
                     live_encode_frame(s);
                     s->pcm_used = 0;
                 }
             }
         }
     }
-    memcpy(old_ref, ref, XC_RESIDUAL_HOP * sizeof(*ref));
+    memcpy(old_ref, ref, CC_RESIDUAL_HOP * sizeof(*ref));
     s->ref_index = (s->ref_index + 1) % LIVE_REF_HOPS;
 }
 
 static u32 residual_hop(u32 start, const s16 *linear, const s16 *reference)
 {
-    u32 begin = xc_rt_clock_us();
-    xc_residual_process(residual_state, linear, reference, far_input);
-    u32 elapsed = xc_rt_elapsed_us(begin, xc_rt_clock_us());
+    u32 begin = cc_rt_clock_us();
+    cc_residual_process(residual_state, linear, reference, far_input);
+    u32 elapsed = cc_rt_elapsed_us(begin, cc_rt_clock_us());
     if (linear) {
         rt.live_hops++;
         rt.hop_total_us += elapsed;
@@ -366,9 +366,9 @@ static u32 residual_hop(u32 start, const s16 *linear, const s16 *reference)
     }
     if (live) {
         live_agc_hop(live, far_input, reference);
-    } else if (start >= XC_RESIDUAL_DELAY) {
-        struct export_frame *aligned = samples + (start - XC_RESIDUAL_DELAY);
-        for (unsigned i = 0; i < XC_RESIDUAL_HOP; i++) {
+    } else if (start >= CC_RESIDUAL_DELAY) {
+        struct export_frame *aligned = samples + (start - CC_RESIDUAL_DELAY);
+        for (unsigned i = 0; i < CC_RESIDUAL_HOP; i++) {
             rt.changed += aligned[i].v4 != far_input[i];
             aligned[i].v4 = far_input[i];
         }
@@ -398,9 +398,9 @@ static int process_block(const struct adc_block *input, unsigned start, struct p
         far_input[i] = MAX(-32768, MIN(32767, scaled));
     }
     rt.active_ref_blocks += ref_power >= gate_power;
-    u32 begin = xc_rt_clock_us();
-    int err = xianchong_aec_process(near_input, far_input, linear_output);
-    times->linear_us = xc_rt_elapsed_us(begin, xc_rt_clock_us());
+    u32 begin = cc_rt_clock_us();
+    int err = chengchong_aec_process(near_input, far_input, linear_output);
+    times->linear_us = cc_rt_elapsed_us(begin, cc_rt_clock_us());
     if (err) {
         return -1;
     }
@@ -409,8 +409,8 @@ static int process_block(const struct adc_block *input, unsigned start, struct p
     for (unsigned i = 0; i < RT_BLOCK; i++) {
         near_input[i] = input->pair[2 * i + 1];
     }
-    for (unsigned hop = 0; hop < RT_BLOCK; hop += XC_RESIDUAL_HOP) {
-        times->v4_us[hop / XC_RESIDUAL_HOP] = residual_hop(start + hop, linear_output + hop, near_input + hop);
+    for (unsigned hop = 0; hop < RT_BLOCK; hop += CC_RESIDUAL_HOP) {
+        times->v4_us[hop / CC_RESIDUAL_HOP] = residual_hop(start + hop, linear_output + hop, near_input + hop);
     }
     return 0;
 }
@@ -441,11 +441,11 @@ static void capture_worker(void *priv)
         wait = 0;
 
         struct processing_times times;
-        u32 begin = xc_rt_clock_us();
+        u32 begin = cc_rt_clock_us();
         int err = process_block(input, index * RT_BLOCK, &times);
-        u32 end = xc_rt_clock_us();
-        u32 cost = xc_rt_elapsed_us(begin, end);
-        u32 response = xc_rt_elapsed_us(input->arrival_us, end);
+        u32 end = cc_rt_clock_us();
+        u32 cost = cc_rt_elapsed_us(begin, end);
+        u32 response = cc_rt_elapsed_us(input->arrival_us, end);
         if (slow_blocks && !err && (response > BLOCK_US || times.v4_us[0] > HOP_US || times.v4_us[1] > HOP_US)) {
             // This worker owns the slot until completed advances. At most one
             // entry per captured block, including blocks delayed only in FIFO.
@@ -473,7 +473,7 @@ static void capture_worker(void *priv)
         int flush = !live && rt.completed == RT_BLOCKS && !stopping && !rt.error;
         spin_unlock(&rt_lock);
         if (flush) {
-            for (u32 tail = 0; tail < XC_RESIDUAL_DELAY; tail += XC_RESIDUAL_HOP) {
+            for (u32 tail = 0; tail < CC_RESIDUAL_DELAY; tail += CC_RESIDUAL_HOP) {
                 residual_hop(MIC_FRAMES + tail, NULL, NULL);
             }
             spin_lock(&rt_lock);
@@ -495,7 +495,7 @@ static int prepare_worker(void)
         }
         // app_core is priority 1. Keep this worker at the same priority so
         // equal-priority time slicing can run the tone-launch timer callback.
-        if (os_task_create(capture_worker, NULL, 1, 1024, 0, "xc_rt_aec")) {
+        if (os_task_create(capture_worker, NULL, 1, 1024, 0, "cc_rt_aec")) {
             os_sem_del(&worker_idle, 0);
             os_sem_del(&work_ready, 0);
             return -1;
@@ -514,7 +514,7 @@ static void stop_processing(void)
     collecting = 0;
     spin_unlock(&rt_lock);
     if (adc_open) {
-        xianchong_adc_pair_close(&output);
+        chengchong_adc_pair_close(&output);
         adc_open = 0;
     }
     spin_lock(&rt_lock);
@@ -526,7 +526,7 @@ static void stop_processing(void)
         os_sem_pend(&worker_idle, 0);
     }
     if (aec_acquired) {
-        xianchong_aec_close();
+        chengchong_aec_close();
         aec_acquired = 0;
     }
     free(fifo);
@@ -558,8 +558,8 @@ static void print_rt_summary(void)
                "dac_polls=%u dac_empty_polls=%u\n",
                capture_id, tone_end_frame, (unsigned)tone_interrupted, playback.files, playback.primed_files,
                playback.polls, playback.empty_polls);
-        for (unsigned i = 0; i < XC_RT_DIGIT_COUNT; i++) {
-            const struct xc_rt_digit_timing *digit = &playback.digits[i];
+        for (unsigned i = 0; i < CC_RT_DIGIT_COUNT; i++) {
+            const struct cc_rt_digit_timing *digit = &playback.digits[i];
             printf("[RT] DIGIT id=%u digit=%u valid=%u start_us=%u first_pcm_us=%u close_us=%u\n",
                    capture_id, i + 1, digit->valid, digit->start_us, digit->first_pcm_us, digit->close_us);
         }
@@ -569,14 +569,14 @@ static void print_rt_summary(void)
 static void end_playback_probe(void)
 {
     if (playback_active) {
-        xc_rt_playback_end(&playback);
+        cc_rt_playback_end(&playback);
         playback_active = 0;
     }
 }
 
 static int start_cpu_clock(void)
 {
-    if (xc_rt_cpu_clock_start(&cpu_clock_before_hz, &cpu_clock_during_hz)) {
+    if (cc_rt_cpu_clock_start(&cpu_clock_before_hz, &cpu_clock_during_hz)) {
         return -1;
     }
     cpu_clock_active = 1;
@@ -588,7 +588,7 @@ static int start_cpu_clock(void)
 static void stop_cpu_clock(void)
 {
     if (cpu_clock_active) {
-        u32 after_hz = xc_rt_cpu_clock_stop();
+        u32 after_hz = cc_rt_cpu_clock_stop();
         cpu_clock_active = 0;
         printf("[RT] CLOCK_END id=%u restored_hz=%u\n", capture_id, after_hz);
     }
@@ -600,7 +600,7 @@ static int start_live_encoder(struct live_capture *s)
     if (!s->encoder || !s->encoder->need_buf || !s->encoder->open || !s->encoder->run) {
         return -1;
     }
-    u32 bytes = s->encoder->need_buf(XC_OPUS_RATE);
+    u32 bytes = s->encoder->need_buf(CC_OPUS_RATE);
     s->work = bytes ? zalloc(bytes) : NULL;
     if (!s->work) {
         return -1;
@@ -608,7 +608,7 @@ static int start_live_encoder(struct live_capture *s)
     s->io.priv = s;
     s->io.input = live_pcm_in;
     s->io.output = live_packet_out;
-    return s->encoder->open(s->work, &s->io, XC_DUPLEX_OPUS_QUALITY, XC_OPUS_RATE) ? -1 : 0;
+    return s->encoder->open(s->work, &s->io, CC_DUPLEX_OPUS_QUALITY, CC_OPUS_RATE) ? -1 : 0;
 }
 
 // The fixed-window tests and the duplex stream use the same ADC, AEC
@@ -617,35 +617,35 @@ static const char *open_capture_input(void)
 {
     fifo_capacity = live ? LIVE_FIFO_BLOCKS : RT_FIFO_BLOCKS;
     fifo = malloc(fifo_capacity * sizeof(*fifo));
-    residual_state = malloc(xc_residual_bytes());
+    residual_state = malloc(cc_residual_bytes());
     if (!fifo || !residual_state) {
         return "no_ram";
     }
-    xc_residual_init(residual_state);
-    if (xianchong_aec_open()) {
+    cc_residual_init(residual_state);
+    if (chengchong_aec_open()) {
         return "aec_open";
     }
     aec_acquired = 1;
-    if (xc_rt_clock_start()) {
+    if (cc_rt_clock_start()) {
         return "rt_clock";
     }
     if (prepare_worker()) {
         return "worker_create";
     }
     output.handler = mic_input;
-    if (xianchong_adc_pair_open(&output, MIC_RATE, MIC_GAIN, REF_GAIN)) {
+    if (chengchong_adc_pair_open(&output, MIC_RATE, MIC_GAIN, REF_GAIN)) {
         return "adc_open";
     }
     adc_open = 1;
     return NULL;
 }
 
-int xc_duplex_mic_active(void)
+int cc_duplex_mic_active(void)
 {
     return phase == DUPLEX;
 }
 
-void xc_duplex_mic_stop(void)
+void cc_duplex_mic_stop(void)
 {
     if (phase != DUPLEX) {
         return;
@@ -673,7 +673,7 @@ void xc_duplex_mic_stop(void)
 static int start_duplex_mic(int buffer_before_connect)
 {
     if (phase != IDLE || voice.state != VOICE_IDLE || shutting_down || app_var.goto_poweroff_flag ||
-        bt_audio_is_running() || tone_get_status() || xianchong_opus_play_busy()) {
+        bt_audio_is_running() || tone_get_status() || chengchong_opus_play_busy()) {
         return -1;
     }
     phase = DUPLEX;
@@ -699,7 +699,7 @@ static int start_duplex_mic(int buffer_before_connect)
     }
     if (error) {
         printf("[JD-MIC] LIVE_FAIL reason=%s\n", error);
-        xc_duplex_mic_stop();
+        cc_duplex_mic_stop();
         return -1;
     }
     spin_lock(&rt_lock);
@@ -708,23 +708,23 @@ static int start_duplex_mic(int buffer_before_connect)
     collecting = 1;
     spin_unlock(&rt_lock);
     printf("[JD-MIC] LIVE_START rate=%u frame_ms=%u packet_bytes=%u\n",
-           MIC_RATE, XC_VOICE_FRAME_MS, XC_DUPLEX_OPUS_BYTES);
+           MIC_RATE, CC_VOICE_FRAME_MS, CC_DUPLEX_OPUS_BYTES);
     return 0;
 }
 
-int xc_duplex_mic_start(void)
+int cc_duplex_mic_start(void)
 {
     return start_duplex_mic(0);
 }
 
-int xc_duplex_mic_start_buffered(void)
+int cc_duplex_mic_start_buffered(void)
 {
     return start_duplex_mic(1);
 }
 
-int xc_duplex_mic_pending(void)
+int cc_duplex_mic_pending(void)
 {
-    if (!xc_duplex_mic_active()) {
+    if (!cc_duplex_mic_active()) {
         return -1;
     }
     spin_lock(&rt_lock);
@@ -733,9 +733,9 @@ int xc_duplex_mic_pending(void)
     return count;
 }
 
-int xc_duplex_mic_packet(u8 *dst, unsigned capacity)
+int cc_duplex_mic_packet(u8 *dst, unsigned capacity)
 {
-    if (!dst || capacity < XC_DUPLEX_OPUS_BYTES || !xc_duplex_mic_active()) {
+    if (!dst || capacity < CC_DUPLEX_OPUS_BYTES || !cc_duplex_mic_active()) {
         return -1;
     }
     spin_lock(&rt_lock);
@@ -750,9 +750,9 @@ int xc_duplex_mic_packet(u8 *dst, unsigned capacity)
     } else if (live->consumed != live->produced) {
         const u8 *slot = live->connect_packets ? live->connect_packets[live->consumed % CONNECT_PACKET_SLOTS] :
                                                  live->packets[live->consumed % LIVE_PACKET_SLOTS];
-        memcpy(dst, slot, XC_DUPLEX_OPUS_BYTES);
+        memcpy(dst, slot, CC_DUPLEX_OPUS_BYTES);
         live->consumed++;
-        result = XC_DUPLEX_OPUS_BYTES;
+        result = CC_DUPLEX_OPUS_BYTES;
     }
     if (live->connect_packets && live->consumed == live->produced) {
         drained = live->connect_packets;
@@ -797,12 +797,12 @@ static void release_capture(void)
     if (phase == WARMING || phase == RECORDING) {
         stop_recording();
     } else if (phase == ENCODING_OPUS) {
-        xc_opus_encode_stop();
-        clock_remove_set(XIANCHONG_RT_CLK);
+        cc_opus_encode_stop();
+        clock_remove_set(CHENGCHONG_RT_CLK);
     } else if (phase == COMPARING_AGC && voice.state == VOICE_RECORDING) {
-        clock_remove_set(XIANCHONG_RT_CLK);
+        clock_remove_set(CHENGCHONG_RT_CLK);
     } else if (phase == SELF_TEST && aec_acquired) {
-        xianchong_aec_close();
+        chengchong_aec_close();
         aec_acquired = 0;
     }
     free(slow_blocks);
@@ -848,7 +848,7 @@ static void report_tick(void)
     phase = COMPARING_AGC;
     if (voice.state == VOICE_RECORDING) {
         // The ADC and worker are idle. Service stored PCM on a shorter timer.
-        clock_add_set(XIANCHONG_RT_CLK);
+        clock_add_set(CHENGCHONG_RT_CLK);
         sys_timer_modify(timer_id, VOICE_POST_TICK_MS);
     }
     printf("[AGC] BEGIN id=%u stage=post_capture frame=%u max_db=12 ref=pg8 peak_target_dbfs=%d ndt_speech_thr_dbfs=%d\n",
@@ -889,9 +889,9 @@ static void agc_tick(void)
     if (voice.state == VOICE_RECORDING || !opus_capture_done) {
         phase = ENCODING_OPUS;
         if (voice.state != VOICE_RECORDING) {
-            clock_add_set(XIANCHONG_RT_CLK);
+            clock_add_set(CHENGCHONG_RT_CLK);
         }
-        if (xc_opus_encode_start(capture_id, MIC_FRAMES, read_agc_samples,
+        if (cc_opus_encode_start(capture_id, MIC_FRAMES, read_agc_samples,
                                  voice.state == VOICE_RECORDING ? store_question : NULL)) {
             release_capture();
         }
@@ -937,7 +937,7 @@ static void abort_capture(const char *reason)
 // are mutable. Use a separate output buffer just like the microphone path.
 static void selftest_input(int echo)
 {
-    for (unsigned i = 0; i < XIANCHONG_AEC_FRAME_SAMPLES; i++) {
+    for (unsigned i = 0; i < CHENGCHONG_AEC_FRAME_SAMPLES; i++) {
         test.random = test.random * 1664525u + 1013904223u;
         int noise = (int)(test.random >> 18) - 8192;
         int ref = echo ? noise : 0;
@@ -960,15 +960,15 @@ static int erle_db10(float db)
 
 static void selftest_tick(void)
 {
-    const unsigned window_samples = WINDOW_BLOCKS * XIANCHONG_AEC_FRAME_SAMPLES;
+    const unsigned window_samples = WINDOW_BLOCKS * CHENGCHONG_AEC_FRAME_SAMPLES;
     int echo = test.blocks < ECHO_WINDOWS * WINDOW_BLOCKS;
-    struct xianchong_aec_status status;
+    struct chengchong_aec_status status;
     selftest_input(echo);
-    if (xianchong_aec_process_with_status(near_input, far_input, linear_output, &status)) {
+    if (chengchong_aec_process_with_status(near_input, far_input, linear_output, &status)) {
         abort_capture("aec_process");
         return;
     }
-    for (unsigned i = 0; i < XIANCHONG_AEC_FRAME_SAMPLES; i++) {
+    for (unsigned i = 0; i < CHENGCHONG_AEC_FRAME_SAMPLES; i++) {
         int out = linear_output[i];
         int error = out - test_mic[i];  // |synthetic mic| <= 4096
         test.window.out_power += out * out;
@@ -1001,7 +1001,7 @@ static void selftest_tick(void)
         printf("[AEC-TEST] END echo=%s near=%s blocks=%u\n", test.echo_result, near_result, test.blocks);
         selftest_done = 1;
         release_capture();
-        if (xianchong_opus_play_start()) {
+        if (chengchong_opus_play_start()) {
             puts("[OPUS-PLAY] ABORT reason=start\n");
         }
         return;
@@ -1051,7 +1051,7 @@ static void test_tone_done(void *priv, int interrupted)
 static void capture_tick(void *priv)
 {
     if (app_var.goto_poweroff_flag) {
-        xianchong_mic_capture_shutdown();
+        chengchong_mic_capture_shutdown();
         return;
     }
     if (phase == SELF_TEST) {
@@ -1072,13 +1072,13 @@ static void capture_tick(void *priv)
     }
     if (phase == ENCODING_OPUS) {
         unsigned limit = voice.state == VOICE_RECORDING ? VOICE_OPUS_BATCH : 1;
-        u32 begin = xc_rt_clock_us();
+        u32 begin = cc_rt_clock_us();
         int result = 0;
         for (unsigned i = 0; i < limit; ++i) {
-            result = xc_opus_encode_tick();
+            result = cc_opus_encode_tick();
             // Yield between whole codec frames so app_core can process S4 and UART events.
             if (result || (voice.state == VOICE_RECORDING &&
-                           xc_rt_clock_us() - begin >= VOICE_OPUS_SLICE_US)) {
+                           cc_rt_clock_us() - begin >= VOICE_OPUS_SLICE_US)) {
                 break;
             }
         }
@@ -1087,7 +1087,7 @@ static void capture_tick(void *priv)
                 if (result > 0 && voice.count == VOICE_PACKETS) {
                     voice.state = VOICE_READY;
                     printf("[JD-MIC] ENCODED packets=%u bytes=%u frame_ms=%u\n",
-                           voice.count, voice.count * VOICE_PACKET_BYTES, XC_VOICE_FRAME_MS);
+                           voice.count, voice.count * VOICE_PACKET_BYTES, CC_VOICE_FRAME_MS);
                 }
             } else {
                 opus_capture_done = result > 0;
@@ -1137,7 +1137,7 @@ static void capture_tick(void *priv)
                 abort_capture("late_tone_request");
                 return;
             }
-            xc_rt_playback_begin();
+            cc_rt_playback_begin();
             playback_active = 1;
             int err = tone_play_with_callback_by_list(speech_list, 1, test_tone_done, (void *)capture_id);
             printf("[MIC] SPEAKER id=%u digits=1-6 request_frame=%u result=%d\n", capture_id, frames, err);
@@ -1148,7 +1148,7 @@ static void capture_tick(void *priv)
             u32 span = rt.last_us - rt.first_us;
             u32 coarse_us = (rt.last_ms - rt.first_ms) * 1000;
             u32 difference = span > coarse_us ? span - coarse_us : coarse_us - span;
-            if (!xc_rt_clock_valid() || difference > MIC_TIMING_MARGIN_MS * 1000) {
+            if (!cc_rt_clock_valid() || difference > MIC_TIMING_MARGIN_MS * 1000) {
                 abort_capture("clock_discontinuity");
                 return;
             }
@@ -1172,7 +1172,7 @@ static void capture_tick(void *priv)
     }
 }
 
-int xianchong_mic_capture_busy(void)
+int chengchong_mic_capture_busy(void)
 {
     return phase != IDLE;
 }
@@ -1182,7 +1182,7 @@ static void capture_request(int for_dialogue)
     if (shutting_down || app_var.goto_poweroff_flag) {
         return;
     }
-    if (xianchong_opus_play_busy()) {
+    if (chengchong_opus_play_busy()) {
         puts("[OPUS-PLAY] busy\n");
         return;
     }
@@ -1199,7 +1199,7 @@ static void capture_request(int for_dialogue)
             puts("[AEC-TEST] ABORT reason=audio_busy blocks=0\n");
             return;
         }
-        int err = xianchong_aec_open();
+        int err = chengchong_aec_open();
         if (err) {
             printf("[AEC-TEST] ABORT reason=aec_open result=%d blocks=0\n", err);
             return;
@@ -1214,7 +1214,7 @@ static void capture_request(int for_dialogue)
             return;
         }
         printf("[AEC-TEST] BEGIN rate=%u block=%u delay_samples=%u gain=1/2 window_blocks=%u\n",
-               MIC_RATE, (unsigned)XIANCHONG_AEC_FRAME_SAMPLES, (unsigned)TEST_DELAY, (unsigned)WINDOW_BLOCKS);
+               MIC_RATE, (unsigned)CHENGCHONG_AEC_FRAME_SAMPLES, (unsigned)TEST_DELAY, (unsigned)WINDOW_BLOCKS);
         return;
     }
     capture_id++;
@@ -1248,14 +1248,14 @@ static void capture_request(int for_dialogue)
            for_dialogue ? "question" : case_names[scenario], MIC_PREPARE_MS);
 }
 
-void xianchong_mic_capture_request(void)
+void chengchong_mic_capture_request(void)
 {
     if (voice.state == VOICE_IDLE) {
         capture_request(0);
     }
 }
 
-int xc_voice_record(void)
+int cc_voice_record(void)
 {
     if (voice.state != VOICE_IDLE || phase != IDLE) {
         return -1;
@@ -1269,7 +1269,7 @@ int xc_voice_record(void)
     return 0;
 }
 
-int xc_voice_ready(void)
+int cc_voice_ready(void)
 {
     if (voice.state == VOICE_RECORDING) {
         return 0;
@@ -1277,25 +1277,25 @@ int xc_voice_ready(void)
     return voice.state == VOICE_READY ? 1 : -1;
 }
 
-unsigned xc_voice_packets(void)
+unsigned cc_voice_packets(void)
 {
     return voice.state == VOICE_READY ? voice.count : 0;
 }
 
-unsigned xc_voice_packet(unsigned index, const u8 **data)
+unsigned cc_voice_packet(unsigned index, const u8 **data)
 {
     if (!data) {
         return 0;
     }
     *data = NULL;
-    if (index >= xc_voice_packets()) {
+    if (index >= cc_voice_packets()) {
         return 0;
     }
     *data = voice.data + index * VOICE_PACKET_BYTES;
     return VOICE_PACKET_BYTES;
 }
 
-void xc_voice_release(void)
+void cc_voice_release(void)
 {
     if (voice.state == VOICE_RECORDING) {
         release_capture();
@@ -1304,12 +1304,12 @@ void xc_voice_release(void)
     }
 }
 
-void xianchong_mic_capture_shutdown(void)
+void chengchong_mic_capture_shutdown(void)
 {
     shutting_down = 1;
-    xianchong_opus_play_stop();
+    chengchong_opus_play_stop();
     if (phase == DUPLEX) {
-        xc_duplex_mic_stop();
+        cc_duplex_mic_stop();
     } else if (phase != IDLE) {
         abort_capture("shutdown");
     }

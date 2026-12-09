@@ -12,9 +12,9 @@
 #include "clock_cfg.h"
 #include "audio_dec.h"
 
-#ifdef CONFIG_BOARD_XIANCHONG
+#ifdef CONFIG_BOARD_CHENGCHONG
 #include "audio_way.h"
-#include "board_7014f5_demo/xianchong_rt_playback.h"
+#include "board_7014f5_demo/chengchong_rt_playback.h"
 #endif
 
 #define AUDIO_DEC_TONE_AT_CODE_EVENT_CB		AT(.audio_dec_tone_event_callback)
@@ -347,100 +347,100 @@ static void tone_dec_end_ctrl(struct tone_dec_handle *dec)
     os_mutex_post(&dec->mutex);
 }
 
-#ifdef CONFIG_BOARD_XIANCHONG
-static struct xc_rt_playback_stats xc_playback;
-static volatile u8 xc_playback_enabled;
-static const void *xc_digit_file;
-static enum { XC_FIRST_PCM, XC_WAIT_BUFFERED, XC_BUFFERED } xc_digit_state;
+#ifdef CONFIG_BOARD_CHENGCHONG
+static struct cc_rt_playback_stats cc_playback;
+static volatile u8 cc_playback_enabled;
+static const void *cc_digit_file;
+static enum { CC_FIRST_PCM, CC_WAIT_BUFFERED, CC_BUFFERED } cc_digit_state;
 
 // Called under the audio-way lock for the currently tracked decoder.
-static struct xc_rt_digit_timing *xc_current_digit(void)
+static struct cc_rt_digit_timing *cc_current_digit(void)
 {
-    if (!xc_playback.files || xc_playback.files > XC_RT_DIGIT_COUNT) {
+    if (!cc_playback.files || cc_playback.files > CC_RT_DIGIT_COUNT) {
         return NULL;
     }
-    return &xc_playback.digits[xc_playback.files - 1];
+    return &cc_playback.digits[cc_playback.files - 1];
 }
 
-void xc_rt_playback_begin(void)
+void cc_rt_playback_begin(void)
 {
     AUDIO_WAY_PEND();
-    memset(&xc_playback, 0, sizeof(xc_playback));
-    xc_digit_file = NULL;
-    xc_playback_enabled = 1;
+    memset(&cc_playback, 0, sizeof(cc_playback));
+    cc_digit_file = NULL;
+    cc_playback_enabled = 1;
     AUDIO_WAY_POST();
 }
 
-int xc_rt_playback_is_active(void)
+int cc_rt_playback_is_active(void)
 {
-    return xc_playback_enabled;
+    return cc_playback_enabled;
 }
 
-void xc_rt_playback_end(struct xc_rt_playback_stats *stats)
+void cc_rt_playback_end(struct cc_rt_playback_stats *stats)
 {
-    if (!xc_playback_enabled && !stats) {
+    if (!cc_playback_enabled && !stats) {
         return;
     }
     AUDIO_WAY_PEND();
-    xc_playback_enabled = 0;
-    xc_digit_file = NULL;
+    cc_playback_enabled = 0;
+    cc_digit_file = NULL;
     if (stats) {
-        *stats = xc_playback;
+        *stats = cc_playback;
     }
     AUDIO_WAY_POST();
 }
 
-static void xc_playback_file_start(const void *file)
+static void cc_playback_file_start(const void *file)
 {
     AUDIO_WAY_PEND();
-    if (xc_playback_enabled) {
-        xc_playback.files++;
-        xc_digit_file = file;
-        xc_digit_state = XC_FIRST_PCM;
-        struct xc_rt_digit_timing *digit = xc_current_digit();
+    if (cc_playback_enabled) {
+        cc_playback.files++;
+        cc_digit_file = file;
+        cc_digit_state = CC_FIRST_PCM;
+        struct cc_rt_digit_timing *digit = cc_current_digit();
         if (digit) {
-            digit->start_us = xc_rt_capture_time_us();
-            digit->valid = XC_RT_DIGIT_START;
+            digit->start_us = cc_rt_capture_time_us();
+            digit->valid = CC_RT_DIGIT_START;
         }
     }
     AUDIO_WAY_POST();
 }
 
-static void xc_playback_probe(const void *file)
+static void cc_playback_probe(const void *file)
 {
     AUDIO_WAY_PEND();
-    if (file == xc_digit_file && xc_digit_state == XC_FIRST_PCM) {
+    if (file == cc_digit_file && cc_digit_state == CC_FIRST_PCM) {
         // The first callback precedes the first write of this digit.
-        xc_digit_state = XC_WAIT_BUFFERED;
-        struct xc_rt_digit_timing *digit = xc_current_digit();
+        cc_digit_state = CC_WAIT_BUFFERED;
+        struct cc_rt_digit_timing *digit = cc_current_digit();
         if (digit) {
-            digit->first_pcm_us = xc_rt_capture_time_us();
-            digit->valid |= XC_RT_DIGIT_PCM;
+            digit->first_pcm_us = cc_rt_capture_time_us();
+            digit->valid |= CC_RT_DIGIT_PCM;
         }
-    } else if (file == xc_digit_file) {
+    } else if (file == cc_digit_file) {
         int frames = sound_pcm_device_buffered_len((void *)AUDIO_WAY_TYPE_DAC);
-        if (frames > 0 && xc_digit_state == XC_WAIT_BUFFERED) {
-            xc_playback.primed_files++;
-            xc_digit_state = XC_BUFFERED;
+        if (frames > 0 && cc_digit_state == CC_WAIT_BUFFERED) {
+            cc_playback.primed_files++;
+            cc_digit_state = CC_BUFFERED;
         }
-        if (frames >= 0 && xc_digit_state == XC_BUFFERED) {
-            xc_playback.polls++;
-            xc_playback.empty_polls += frames == 0;
+        if (frames >= 0 && cc_digit_state == CC_BUFFERED) {
+            cc_playback.polls++;
+            cc_playback.empty_polls += frames == 0;
         }
     }
     AUDIO_WAY_POST();
 }
 
-static void xc_playback_file_close(const void *file)
+static void cc_playback_file_close(const void *file)
 {
     AUDIO_WAY_PEND();
-    if (xc_digit_file == file) {
-        struct xc_rt_digit_timing *digit = xc_current_digit();
+    if (cc_digit_file == file) {
+        struct cc_rt_digit_timing *digit = cc_current_digit();
         if (digit) {
-            digit->close_us = xc_rt_capture_time_us();
-            digit->valid |= XC_RT_DIGIT_CLOSE;
+            digit->close_us = cc_rt_capture_time_us();
+            digit->valid |= CC_RT_DIGIT_CLOSE;
         }
-        xc_digit_file = NULL;
+        cc_digit_file = NULL;
     }
     AUDIO_WAY_POST();
 }
@@ -470,18 +470,18 @@ static int tone_dec_file_app_evt_cb(void *priv, enum audio_dec_app_event event, 
         break;
     case AUDIO_DEC_APP_EVENT_DEC_OUTPUT:
         // param[0]:*data. param[1]:data_len
-#ifdef CONFIG_BOARD_XIANCHONG
-        if (xc_playback_enabled && param[1] > 0) {
-            xc_playback_probe(file_dec);
+#ifdef CONFIG_BOARD_CHENGCHONG
+        if (cc_playback_enabled && param[1] > 0) {
+            cc_playback_probe(file_dec);
         }
 #endif
         break;
     case AUDIO_DEC_APP_EVENT_DEC_POST:
         break;
     case AUDIO_DEC_APP_EVENT_START_INIT_OK:
-#ifdef CONFIG_BOARD_XIANCHONG
-        if (xc_playback_enabled) {
-            xc_playback_file_start(file_dec);
+#ifdef CONFIG_BOARD_CHENGCHONG
+        if (cc_playback_enabled) {
+            cc_playback_file_start(file_dec);
         }
 #endif
         log_i("tone_file start init ok\n");
@@ -504,9 +504,9 @@ static int tone_dec_file_app_evt_cb(void *priv, enum audio_dec_app_event event, 
 #endif /* #if TONE_DEC_REPEAT_EN */
         break;
     case AUDIO_DEC_APP_EVENT_DEC_CLOSE:
-#ifdef CONFIG_BOARD_XIANCHONG
-        if (xc_playback_enabled) {
-            xc_playback_file_close(file_dec);
+#ifdef CONFIG_BOARD_CHENGCHONG
+        if (cc_playback_enabled) {
+            cc_playback_file_close(file_dec);
         }
 #endif
         if (!audio_dec_app_mix_en) {

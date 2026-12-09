@@ -8,7 +8,7 @@
 /code/**/*.depend
 
 # Local JoyInside credentials compiled into this board's firmware
-/code/sdk/apps/watch/board/br28/board_7014f5_demo/xianchong_joy_credentials.local.h
+/code/sdk/apps/watch/board/br28/board_7014f5_demo/chengchong_joy_credentials.local.h
 
 # UI editor session logs
 **/project/debug/*.log

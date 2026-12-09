@@ -1,10 +1,10 @@
-#include "xianchong_residual_echo.h"
-#include "xianchong_residual_calibration.h"
+#include "chengchong_residual_echo.h"
+#include "chengchong_residual_calibration.h"
 #include <math.h>
 #include <string.h>
 
 enum { FRAME = 512, BINS = FRAME / 2 + 1, BANDS = 6 };
-_Static_assert(sizeof(short) == 2 && XC_RESIDUAL_DELAY + XC_RESIDUAL_HOP == FRAME,
+_Static_assert(sizeof(short) == 2 && CC_RESIDUAL_DELAY + CC_RESIDUAL_HOP == FRAME,
                "residual filter PCM format or frame layout changed");
 
 /* ceil(frequency / 31.25 Hz) for the six [150, 4000) Hz speech bands. */
@@ -32,12 +32,12 @@ static float clip01(float x)
     return x < 0 ? 0 : x > 1 ? 1 : x;
 }
 
-unsigned xc_residual_bytes(void)
+unsigned cc_residual_bytes(void)
 {
     return sizeof(struct residual_state);
 }
 
-void xc_residual_init(void *state)
+void cc_residual_init(void *state)
 {
     struct residual_state *s = state;
     memset(s, 0, sizeof(*s));
@@ -58,7 +58,7 @@ void xc_residual_init(void *state)
     for (unsigned b = 0; b < BANDS; b++) {
         float floor = 0;
         for (unsigned k = band_edge[b]; k < band_edge[b + 1]; k++) {
-            floor += xc_mic_floor[k];
+            floor += cc_mic_floor[k];
         }
         s->noise[b] = 2 * floor + 1;
         s->broad_noise += 2 * floor;
@@ -101,11 +101,11 @@ static void fft(struct residual_state *s, int inverse)
 
 static void append_hop(short *history, const short *input)
 {
-    memmove(history, history + XC_RESIDUAL_HOP, XC_RESIDUAL_DELAY * sizeof(short));
+    memmove(history, history + CC_RESIDUAL_HOP, CC_RESIDUAL_DELAY * sizeof(short));
     if (input) {
-        memcpy(history + XC_RESIDUAL_DELAY, input, XC_RESIDUAL_HOP * sizeof(short));
+        memcpy(history + CC_RESIDUAL_DELAY, input, CC_RESIDUAL_HOP * sizeof(short));
     } else {
-        memset(history + XC_RESIDUAL_DELAY, 0, XC_RESIDUAL_HOP * sizeof(short));
+        memset(history + CC_RESIDUAL_DELAY, 0, CC_RESIDUAL_HOP * sizeof(short));
     }
 }
 
@@ -136,8 +136,8 @@ static void analyze(struct residual_state *s)
     }
     for (unsigned k = 0; k < BINS; k++) {
         s->observed[k] = smooth_bins(s->mic_history + k);
-        float ref = maximum(0, smooth_bins(s->ref_history + k) - xc_ref_floor[k]);
-        s->tail[k] = maximum(0.95f * s->tail[k], ref * xc_echo_ratio[k]);
+        float ref = maximum(0, smooth_bins(s->ref_history + k) - cc_ref_floor[k]);
+        s->tail[k] = maximum(0.95f * s->tail[k], ref * cc_echo_ratio[k]);
     }
 }
 
@@ -197,7 +197,7 @@ static float update_protection(struct residual_state *s)
     return 1 - clip01(broad_echo / s->broad_noise) * (1 - s->protection);
 }
 
-void xc_residual_process(void *state, const short *aec, const short *pg8, short *out)
+void cc_residual_process(void *state, const short *aec, const short *pg8, short *out)
 {
     struct residual_state *s = state;
     append_hop(s->mic, aec);
@@ -230,10 +230,10 @@ void xc_residual_process(void *state, const short *aec, const short *pg8, short 
     for (unsigned i = 0; i < FRAME; i++) {
         s->overlap[i] += s->real[i] * s->window[i] * (0.5f / FRAME);
     }
-    for (unsigned i = 0; i < XC_RESIDUAL_HOP; i++) {
+    for (unsigned i = 0; i < CC_RESIDUAL_HOP; i++) {
         float sample = s->overlap[i];
         out[i] = sample >= 32767 ? 32767 : sample <= -32768 ? -32768 : (short)lrintf(sample);
     }
-    memmove(s->overlap, s->overlap + XC_RESIDUAL_HOP, XC_RESIDUAL_DELAY * sizeof(float));
-    memset(s->overlap + XC_RESIDUAL_DELAY, 0, XC_RESIDUAL_HOP * sizeof(float));
+    memmove(s->overlap, s->overlap + CC_RESIDUAL_HOP, CC_RESIDUAL_DELAY * sizeof(float));
+    memset(s->overlap + CC_RESIDUAL_DELAY, 0, CC_RESIDUAL_HOP * sizeof(float));
 }

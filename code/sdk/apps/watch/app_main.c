@@ -123,11 +123,11 @@ extern const int support_user_file_update_v2_en;
 extern void ex_flash_file_download_init(void);
 extern void user_file_flash_file_download_init(void);
 
-#ifdef CONFIG_BOARD_XIANCHONG
-#include "board/br28/board_7014f5_demo/xianchong_lcd.h"
-#include "board/br28/board_7014f5_demo/xianchong_mic_capture.h"
+#ifdef CONFIG_BOARD_CHENGCHONG
+#include "board/br28/board_7014f5_demo/chengchong_lcd.h"
+#include "board/br28/board_7014f5_demo/chengchong_mic_capture.h"
 /* The press which powered the board must be released before S4 can shut it down. */
-static void xianchong_power_key_scan(void *priv)
+static void chengchong_power_key_scan(void *priv)
 {
     enum {
         WAIT_BOOT_RELEASE, WAIT_PRESS, MEASURE_PRESS, WAIT_OFF_RELEASE, SHUTTING_DOWN
@@ -163,25 +163,25 @@ static void xianchong_power_key_scan(void *priv)
         if (!pressed) {
             state = WAIT_PRESS;
         } else if (now - pressed_at >= TCFG_POWER_KEY_HOLD_MS) {
-            puts("[XC] S4 held; release to power off\n");
+            puts("[CC] S4 held; release to power off\n");
             state = WAIT_OFF_RELEASE;
-            xianchong_lcd_stop();
-            xianchong_mic_capture_shutdown();
+            chengchong_lcd_stop();
+            chengchong_mic_capture_shutdown();
         }
         break;
     case WAIT_OFF_RELEASE:
         if (!pressed) {
             state = SHUTTING_DOWN;
-            puts("[XC] S4 released; shutting down\n");
+            puts("[CC] S4 released; shutting down\n");
             sys_enter_soft_poweroff(NULL);
         }
         break;
     }
 }
 
-static void xianchong_uptime(void *priv)
+static void chengchong_uptime(void *priv)
 {
-    printf("[XC] uptime %u ms\n", timer_get_ms());
+    printf("[CC] uptime %u ms\n", timer_get_ms());
 }
 #endif
 
@@ -191,11 +191,11 @@ void app_main()
     static struct effect_sca_alpha sal = {0};
 #endif
     log_info("app_main \n");
-#ifdef CONFIG_BOARD_XIANCHONG
-    puts("[XC] SDK started, PC0 power hold active\n");
-    sys_timer_add(NULL, xianchong_power_key_scan, 20);
-    sys_timer_add(NULL, xianchong_uptime, 5000);
-    xianchong_lcd_start();
+#ifdef CONFIG_BOARD_CHENGCHONG
+    puts("[CC] SDK started, PC0 power hold active\n");
+    sys_timer_add(NULL, chengchong_power_key_scan, 20);
+    sys_timer_add(NULL, chengchong_uptime, 5000);
+    chengchong_lcd_start();
 #endif
 
     if (config_system_info) {

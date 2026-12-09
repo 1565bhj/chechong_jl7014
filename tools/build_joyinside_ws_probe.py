@@ -13,7 +13,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 BOARD = Path("apps/watch/board/br28/board_7014f5_demo")
-LOCAL_HEADER = BOARD / "xianchong_joy_credentials.local.h"
+LOCAL_HEADER = BOARD / "chengchong_joy_credentials.local.h"
 
 
 def run_phase(label, command, cwd, env, log):
@@ -41,7 +41,7 @@ def build(revision):
         raise RuntimeError("请在装有杰理 C:/JL/pi32 工具链和 PowerShell 的电脑上运行")
     credential_header = ROOT / "code/sdk" / LOCAL_HEADER
     if not credential_header.is_file():
-        raise RuntimeError(f"请复制同目录的 xianchong_joy_credentials.example.h 并填好 {credential_header}")
+        raise RuntimeError(f"请复制同目录的 chengchong_joy_credentials.example.h 并填好 {credential_header}")
 
     dest_root = ROOT / "code/sdk/objs"
     dest_root.mkdir(exist_ok=True)
@@ -52,8 +52,8 @@ def build(revision):
         subprocess.run(["tar", "-xf", str(archive), "-C", str(stage)], check=True)
         archive.unlink()
         sdk = stage / "code/sdk"
-        modem = (sdk / BOARD / "xianchong_modem_probe.c").read_bytes()
-        if b"xianchong_joy_config.h" not in modem:
+        modem = (sdk / BOARD / "chengchong_modem_probe.c").read_bytes()
+        if b"chengchong_joy_config.h" not in modem:
             raise RuntimeError("所选提交未包含板端京东鉴权宏入口")
         env = os.environ.copy()
         env["PATH"] = os.pathsep.join((str(sdk / "tools/utils"), str(tools_dir), env["PATH"]))
@@ -66,11 +66,11 @@ def build(revision):
                       sdk, env, stage / "build.log")
         finally:
             header.unlink()
-        packer = sdk / "cpu/br28/tools/download/watch/package_xianchong.ps1"
+        packer = sdk / "cpu/br28/tools/download/watch/package_chengchong.ps1"
         run_phase("生成离线烧录包", [powershell, "-NoProfile", "-ExecutionPolicy", "Bypass",
                                    "-File", str(packer)], sdk, env, stage / "pack.log")
 
-        (pkg,) = (sdk / "objs").glob("xianchong-*")
+        (pkg,) = (sdk / "objs").glob("chengchong-*")
         if not all((pkg / f).is_file() and (pkg / f).stat().st_size for f in
                    ("flash.cmd", "isd_download.exe", "jl_isd.fw", "app.bin")):
             raise RuntimeError("离线烧录包缺少必要文件")

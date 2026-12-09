@@ -1029,14 +1029,14 @@ struct port_wakeup port1 = {
 };
 #endif
 
-#ifdef CONFIG_BOARD_XIANCHONG
+#ifdef CONFIG_BOARD_CHENGCHONG
 static const struct port_wakeup s4_wakeup = {
     .pullup_down_enable = ENABLE,
     .edge = FALLING_EDGE,
     .iomap = TCFG_POWER_KEY_PORT,
 };
 
-static void xianchong_power_key_input(void)
+static void chengchong_power_key_input(void)
 {
     gpio_set_direction(TCFG_POWER_KEY_PORT, 1);
     gpio_set_pull_down(TCFG_POWER_KEY_PORT, 0);
@@ -1093,7 +1093,7 @@ const struct wakeup_param wk_param = {
 	.port[2] = &port1,
 #endif
 
-#ifdef CONFIG_BOARD_XIANCHONG
+#ifdef CONFIG_BOARD_CHENGCHONG
     .port[3] = &s4_wakeup,
 #elif (TCFG_IOKEY_ENABLE || TCFG_ADKEY_ENABLE)
     .port[3] = &port2,
@@ -1134,7 +1134,7 @@ static void key_wakeup_enable()
 void debug_uart_init(const struct uart_platform_data *data)
 {
 #if TCFG_UART0_ENABLE
-#ifdef CONFIG_BOARD_XIANCHONG
+#ifdef CONFIG_BOARD_CHENGCHONG
     usb_iomode(1);  // DP carries UART TX while the application is running.
 #endif
     if (data) {
@@ -1242,10 +1242,10 @@ void op_aos_get_auth_status(void)
 #endif
 extern void cfg_file_parse(u8 idx);
 
-#ifdef CONFIG_BOARD_XIANCHONG
+#ifdef CONFIG_BOARD_CHENGCHONG
 #if TCFG_POWER_KEY_ONOFF_ENABLE
 /* 按键开机：阻塞等待 S4 按住满 TCFG_POWER_KEY_HOLD_MS，中途松手返回 false */
-static bool xianchong_s4_boot_held(void)
+static bool chengchong_s4_boot_held(void)
 {
     u8 last_pressed = !gpio_read(TCFG_POWER_KEY_PORT);
     u32 changed_at = timer_get_ms();
@@ -1280,21 +1280,21 @@ static bool xianchong_s4_boot_held(void)
 void board_init()
 {
     board_power_init();
-#ifdef CONFIG_BOARD_XIANCHONG
-    xianchong_power_key_input();
+#ifdef CONFIG_BOARD_CHENGCHONG
+    chengchong_power_key_input();
     if (is_wakeup_source(PWR_WK_REASON_EDGE_INDEX3)) {
-        puts("[XC] wake on S4/PB2 falling edge\n");
+        puts("[CC] wake on S4/PB2 falling edge\n");
     }
 #if TCFG_POWER_KEY_ONOFF_ENABLE
-    while (!xianchong_s4_boot_held()) {
-        puts("[XC] S4 idle or short press; entering soft off\n");
+    while (!chengchong_s4_boot_held()) {
+        puts("[CC] S4 idle or short press; entering soft off\n");
         power_set_soft_poweroff();
     }
-    puts("[XC] S4 held 2 s; starting (V1.1 PB2)\n");
+    puts("[CC] S4 held 2 s; starting (V1.1 PB2)\n");
 #else
     /* 上电就开机：不等长按，任何给电动作都直接往下启动。
-     * 运行中的长按关机仍由 app_main.c 的 xianchong_power_key_scan 处理。 */
-    puts("[XC] power-on boot mode; skip S4 hold check\n");
+     * 运行中的长按关机仍由 app_main.c 的 chengchong_power_key_scan 处理。 */
+    puts("[CC] power-on boot mode; skip S4 hold check\n");
 #endif /* TCFG_POWER_KEY_ONOFF_ENABLE */
 #endif
     //adc_vbg_init();
@@ -1322,7 +1322,7 @@ void board_init()
 	CHARGE_EN(0);
     CHGGO_EN(0);
     P3_PINR_CON1 = 0;
-#ifdef CONFIG_BOARD_XIANCHONG
+#ifdef CONFIG_BOARD_CHENGCHONG
     // VPWR doubles as PP0. Keep the amp shut down until the DAC stream starts.
     gpio_direction_output(TCFG_AUDIO_DAC_PA_PORT, 0);
     puts("[SPK] HT6872 CTRL on PP0, active high\n");
@@ -1343,14 +1343,14 @@ void board_init()
 	sd_power_config(4);
 #endif
 
-#if (TCFG_AUDIO_DAC_CONNECT_MODE == DAC_OUTPUT_MONO_LR_DIFF) || defined(CONFIG_BOARD_XIANCHONG)
+#if (TCFG_AUDIO_DAC_CONNECT_MODE == DAC_OUTPUT_MONO_LR_DIFF) || defined(CONFIG_BOARD_CHENGCHONG)
 	// dacrp和pg8合绑，设置高阻
 	gpio_set_pull_up(IO_PORTG_08, 0);
 	gpio_set_pull_down(IO_PORTG_08, 0);
 	gpio_set_direction(IO_PORTG_08, 1);
     gpio_set_die(IO_PORTG_08, 0);
     gpio_set_dieh(IO_PORTG_08, 0);
-#endif /* DACRP/PG8 share a board-level feedback net on Xianchong. */
+#endif /* DACRP/PG8 share a board-level feedback net on Chengchong. */
 
 	// pc8和dm合绑，设置高阻
 	gpio_set_pull_up(IO_PORTC_08, 0);
@@ -1537,8 +1537,8 @@ void board_set_soft_poweroff(void)
 
 
 	//power按键
-#ifdef CONFIG_BOARD_XIANCHONG
-    xianchong_power_key_input();
+#ifdef CONFIG_BOARD_CHENGCHONG
+    chengchong_power_key_input();
     soff_gpio_protect(TCFG_POWER_KEY_PORT);
 #elif TCFG_IOKEY_ENABLE
     soff_gpio_protect(TCFG_IOKEY0);
@@ -1556,7 +1556,7 @@ void board_set_soft_poweroff(void)
     power_awakeup_gpio_filter(IO_VBTCH_DET, PORT_FLT_16ms);
 #endif
 
-#if defined(CONFIG_BOARD_XIANCHONG) || TCFG_IOKEY_ENABLE || TCFG_ADKEY_ENABLE
+#if defined(CONFIG_BOARD_CHENGCHONG) || TCFG_IOKEY_ENABLE || TCFG_ADKEY_ENABLE
     key_wakeup_enable();
 #endif
 
@@ -1577,7 +1577,7 @@ void board_set_soft_poweroff(void)
 
 
 
-#ifdef CONFIG_BOARD_XIANCHONG
+#ifdef CONFIG_BOARD_CHENGCHONG
     /* Keep the external supply on while the SDK puts the remaining pins to sleep. */
     soff_gpio_protect(TCFG_POWER_HOLD_PORT);
 #endif
@@ -1593,7 +1593,7 @@ void board_set_soft_poweroff(void)
 		P3_OSL_CON &= ~(BIT(1)); // dis 32k
 	}
 #endif
-#ifdef CONFIG_BOARD_XIANCHONG
+#ifdef CONFIG_BOARD_CHENGCHONG
     /* R6 pulls Q3's base low when PC0 releases PWR_HOLD; R10 then turns Q4 off. */
     gpio_set_pull_up(TCFG_POWER_HOLD_PORT, 0);
     gpio_set_pull_down(TCFG_POWER_HOLD_PORT, 0);

@@ -1,15 +1,15 @@
-#ifndef XIANCHONG_JOY_QUESTION_H
-#define XIANCHONG_JOY_QUESTION_H
+#ifndef CHENGCHONG_JOY_QUESTION_H
+#define CHENGCHONG_JOY_QUESTION_H
 
 /* Fixed spoken question: 3 + 5 = ?  Raw, mono, 16 kHz Opus at 32 kbit/s CBR.
  * Encoded from the Opus-三加五 test WAV with tools/joyinside_opus.py.
  * Each array row is one independent WebSocket binary message.
  */
-#define XC_JOY_QUESTION_PACKETS      38
-#define XC_JOY_QUESTION_PACKET_BYTES 240
-#define XC_JOY_QUESTION_FRAME_MS     60
+#define CC_JOY_QUESTION_PACKETS      38
+#define CC_JOY_QUESTION_PACKET_BYTES 240
+#define CC_JOY_QUESTION_FRAME_MS     60
 
-static const unsigned char xc_joy_question[XC_JOY_QUESTION_PACKETS][XC_JOY_QUESTION_PACKET_BYTES] = {
+static const unsigned char cc_joy_question[CC_JOY_QUESTION_PACKETS][CC_JOY_QUESTION_PACKET_BYTES] = {
     {
         0x5b, 0x41, 0xd8, 0x02, 0xf9, 0x30, 0x4d, 0xbd, 0xed, 0xd6, 0x73, 0x85, 0xe3, 0xb9, 0x55, 0x72,
         0x83, 0xc1, 0x21, 0x0c, 0x7a, 0x3a, 0xc0, 0xe0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,

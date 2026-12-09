@@ -1,10 +1,10 @@
 #include "app_config.h"
-#ifdef CONFIG_BOARD_XIANCHONG
+#ifdef CONFIG_BOARD_CHENGCHONG
 #include "system/includes.h"
 #include "system/user_cfg.h"
 #include "mbedtls/md.h"
 #include "cJSON.h"
-#include "xianchong_joy_auth.h"
+#include "chengchong_joy_auth.h"
 
 enum { AUTH_STATUS, AUTH_HEADERS, AUTH_FIXED_BODY, AUTH_CLOSE_BODY, AUTH_CHUNK_SIZE, AUTH_CHUNK_DATA,
        AUTH_CHUNK_CR, AUTH_CHUNK_LF, AUTH_TRAILERS, AUTH_COMPLETE };
@@ -23,12 +23,12 @@ static int fail(const char *reason)
     return -1;
 }
 
-const char *xc_auth_error(void)
+const char *cc_auth_error(void)
 {
     return failure ? failure : "none";
 }
 
-void xc_auth_free(void)
+void cc_auth_free(void)
 {
     if (auth) {
         /* Keep neither the access token nor the server's refresh token in the heap. */
@@ -41,7 +41,7 @@ void xc_auth_free(void)
     }
 }
 
-const char *xc_auth_token(void)
+const char *cc_auth_token(void)
 {
     return auth && !failure && auth->stage == AUTH_COMPLETE ? auth->body : NULL;
 }
@@ -73,10 +73,10 @@ static int sign_request(const char *key, const char *secret, const char *timesta
     return 0;
 }
 
-int xc_auth_start(const char *key, const char *secret, const char *bot, const char *timestamp,
+int cc_auth_start(const char *key, const char *secret, const char *bot, const char *timestamp,
                   int (*queue_tx)(const unsigned char *, unsigned))
 {
-    xc_auth_free();
+    cc_auth_free();
     failure = NULL;
     if (!key || !*key || !secret || !*secret || !bot || !*bot || !queue_tx ||
         strlen(key) > 256 || strlen(bot) > 128) {
@@ -283,7 +283,7 @@ static int end_line(void)
     return 0;
 }
 
-int xc_auth_feed(const unsigned char *data, unsigned len)
+int cc_auth_feed(const unsigned char *data, unsigned len)
 {
     if (!auth || failure || (!data && len)) {
         return -1;
@@ -335,7 +335,7 @@ int xc_auth_feed(const unsigned char *data, unsigned len)
     return auth->stage == AUTH_COMPLETE;
 }
 
-int xc_auth_eof(void)
+int cc_auth_eof(void)
 {
     if (!auth || failure) {
         return -1;

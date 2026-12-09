@@ -1,22 +1,22 @@
 #include "app_config.h"
-#ifdef CONFIG_BOARD_XIANCHONG
+#ifdef CONFIG_BOARD_CHENGCHONG
 #include "system/includes.h"
 #include "system/user_cfg.h"
 #include "mbedtls/base64.h"
 #include "mbedtls/sha1.h"
 #include "cJSON.h"
-#include "xianchong_joy_config.h"
-#include "xianchong_joy_ws.h"
-#include "xianchong_joy_question.h"
-#include "xianchong_opus_play.h"
-#include "xianchong_voice_input.h"
+#include "chengchong_joy_config.h"
+#include "chengchong_joy_ws.h"
+#include "chengchong_joy_question.h"
+#include "chengchong_opus_play.h"
+#include "chengchong_voice_input.h"
 
 enum { WAIT_HTTP, WAIT_DEFAULT, WAIT_UPDATE, UPLOAD, WAIT_REPLY, COMPLETE };
 enum { FIXED_QUESTION, RECORDED_MIC, DUPLEX_MIC };
 enum { MESSAGE_MAX = 4096, REQUEST_MAX = 3072, CONTROL_MAX = 125, PING_INTERVAL_MS = 30000 };
-enum { DUPLEX_FRAME_BYTES = 6 + XC_DUPLEX_OPUS_BYTES, DUPLEX_BATCH = 6 };
-_Static_assert(XC_DUPLEX_OPUS_BYTES < 126, "live frames use short WebSocket lengths");
-_Static_assert(sizeof(xc_joy_question[0]) <= XC_VOICE_PACKET_LIMIT, "fixed Opus packet exceeds upload buffer");
+enum { DUPLEX_FRAME_BYTES = 6 + CC_DUPLEX_OPUS_BYTES, DUPLEX_BATCH = 6 };
+_Static_assert(CC_DUPLEX_OPUS_BYTES < 126, "live frames use short WebSocket lengths");
+_Static_assert(sizeof(cc_joy_question[0]) <= CC_VOICE_PACKET_LIMIT, "fixed Opus packet exceeds upload buffer");
 struct joy_ws {
     int (*send)(const unsigned char *, unsigned);
     char request_id[37], expected_accept[29];
@@ -26,7 +26,7 @@ struct joy_ws {
     unsigned reply_packets, reply_bytes;
     unsigned char fin, opcode, message_opcode, stage;
     unsigned char source, asr_final, agent_started, tts_done, round_done;
-#if XC_JOY_DUPLEX
+#if CC_JOY_DUPLEX
     unsigned round_index, playback_index, heartbeat_ms;
     double round_start_ms, playback_start_ms;
     unsigned char has_playback, accept_audio, interrupted, clock_started, awaiting_pong;
@@ -34,7 +34,7 @@ struct joy_ws {
     char round_id[96];
     /* Poll may run halfway through an incoming WebSocket message. */
     /* Manual-mode callers may supply a full 480-byte packet. */
-    unsigned char upload[8 + XC_VOICE_PACKET_LIMIT];
+    unsigned char upload[8 + CC_VOICE_PACKET_LIMIT];
     char message[MESSAGE_MAX + 1];
 };
 static struct joy_ws *ws;
@@ -46,22 +46,22 @@ static int fail(const char *reason)
     return -1;
 }
 
-const char *xc_ws_error(void)
+const char *cc_ws_error(void)
 {
     return failure ? failure : "none";
 }
 
-int xc_ws_question_finished(void)
+int cc_ws_question_finished(void)
 {
     return ws && !failure && ws->stage >= WAIT_REPLY;
 }
 
-int xc_ws_duplex_ready(void)
+int cc_ws_duplex_ready(void)
 {
     return ws && !failure && ws->source == DUPLEX_MIC && ws->stage == UPLOAD;
 }
 
-void xc_ws_free(void)
+void cc_ws_free(void)
 {
     if (ws) {
         free(ws);
@@ -159,7 +159,7 @@ static int make_request(const char *bot, const char *token)
 static int start(const char *bot_id, const char *token, int (*queue_tx)(const unsigned char *, unsigned),
                  int source)
 {
-    xc_ws_free();
+    cc_ws_free();
     failure = NULL;
     ws = zalloc(sizeof(*ws));
     if (!ws) {
@@ -171,8 +171,8 @@ static int start(const char *bot_id, const char *token, int (*queue_tx)(const un
     ws->send = queue_tx;
     ws->source = source;
     if (source != DUPLEX_MIC) {
-        ws->packet_count = source == RECORDED_MIC ? xc_voice_packets() : XC_JOY_QUESTION_PACKETS;
-        ws->frame_ms = source == RECORDED_MIC ? XC_VOICE_FRAME_MS : XC_JOY_QUESTION_FRAME_MS;
+        ws->packet_count = source == RECORDED_MIC ? cc_voice_packets() : CC_JOY_QUESTION_PACKETS;
+        ws->frame_ms = source == RECORDED_MIC ? CC_VOICE_FRAME_MS : CC_JOY_QUESTION_FRAME_MS;
         if (!ws->packet_count) {
             return fail("mic_empty");
         }
@@ -180,18 +180,18 @@ static int start(const char *bot_id, const char *token, int (*queue_tx)(const un
     return make_request(bot_id, token);
 }
 
-int xc_ws_start(const char *bot_id, const char *token, int (*queue_tx)(const unsigned char *, unsigned))
+int cc_ws_start(const char *bot_id, const char *token, int (*queue_tx)(const unsigned char *, unsigned))
 {
     return start(bot_id, token, queue_tx, FIXED_QUESTION);
 }
 
-int xc_ws_start_mic(const char *bot_id, const char *token, int (*queue_tx)(const unsigned char *, unsigned))
+int cc_ws_start_mic(const char *bot_id, const char *token, int (*queue_tx)(const unsigned char *, unsigned))
 {
     return start(bot_id, token, queue_tx, RECORDED_MIC);
 }
 
-#if XC_JOY_DUPLEX
-int xc_ws_start_duplex(const char *bot_id, const char *token, int (*queue_tx)(const unsigned char *, unsigned))
+#if CC_JOY_DUPLEX
+int cc_ws_start_duplex(const char *bot_id, const char *token, int (*queue_tx)(const unsigned char *, unsigned))
 {
     return start(bot_id, token, queue_tx, DUPLEX_MIC);
 }
@@ -346,7 +346,7 @@ static int send_question_event(int ping)
     return send_frame(1, ws->upload, n);
 }
 
-#if XC_JOY_DUPLEX
+#if CC_JOY_DUPLEX
 /* A 115200 baud modem write normally carries three complete WebSocket messages.
  * Catch up with up to six after a heartbeat or a slow modem acknowledgment.
  * The remote peer receives one independently masked 20 ms Opus packet per frame. */
@@ -368,22 +368,22 @@ static int poll_duplex(unsigned now_ms)
         ws->heartbeat_ms = now_ms;
         return 0;
     }
-    if (!xc_duplex_mic_active() || now_ms - ws->last_tx_ms < 3 * XC_VOICE_FRAME_MS) {
+    if (!cc_duplex_mic_active() || now_ms - ws->last_tx_ms < 3 * CC_VOICE_FRAME_MS) {
         return 0;
     }
     unsigned count = 0;
     for (; count < DUPLEX_BATCH; ++count) {
         unsigned char *frame = ws->upload + count * DUPLEX_FRAME_BYTES;
-        int bytes = xc_duplex_mic_packet(frame + 6, XC_DUPLEX_OPUS_BYTES);
+        int bytes = cc_duplex_mic_packet(frame + 6, CC_DUPLEX_OPUS_BYTES);
         if (!bytes) {
             break;
         }
-        if (bytes != XC_DUPLEX_OPUS_BYTES) {
+        if (bytes != CC_DUPLEX_OPUS_BYTES) {
             return fail("duplex_mic_packet");
         }
         frame[0] = 0x82;
-        frame[1] = 0x80 | XC_DUPLEX_OPUS_BYTES;
-        mask_payload(frame + 2, XC_DUPLEX_OPUS_BYTES);
+        frame[1] = 0x80 | CC_DUPLEX_OPUS_BYTES;
+        mask_payload(frame + 2, CC_DUPLEX_OPUS_BYTES);
     }
     if (count) {
         if (ws->send(ws->upload, count * DUPLEX_FRAME_BYTES)) {
@@ -396,12 +396,12 @@ static int poll_duplex(unsigned now_ms)
 }
 #endif
 
-int xc_ws_poll(unsigned now_ms)
+int cc_ws_poll(unsigned now_ms)
 {
     if (!ws || failure) {
         return -1;
     }
-#if XC_JOY_DUPLEX
+#if CC_JOY_DUPLEX
     if (ws->source == DUPLEX_MIC) {
         return ws->stage == UPLOAD ? poll_duplex(now_ms) : 0;
     }
@@ -416,13 +416,13 @@ int xc_ws_poll(unsigned now_ms)
         unsigned size;
         if (ws->source == RECORDED_MIC) {
             packet = NULL;
-            size = xc_voice_packet(ws->uploaded, &packet);
-            if (!packet || !size || size > XC_VOICE_PACKET_LIMIT) {
+            size = cc_voice_packet(ws->uploaded, &packet);
+            if (!packet || !size || size > CC_VOICE_PACKET_LIMIT) {
                 return fail("mic_packet");
             }
         } else {
-            packet = xc_joy_question[ws->uploaded];
-            size = sizeof(xc_joy_question[0]);
+            packet = cc_joy_question[ws->uploaded];
+            size = sizeof(cc_joy_question[0]);
         }
         memcpy(ws->upload + 8, packet, size);
         if (send_frame(2, ws->upload, size)) {
@@ -489,7 +489,7 @@ static int final_transcript(const cJSON *content)
     return 0;
 }
 
-#if XC_JOY_DUPLEX
+#if CC_JOY_DUPLEX
 /* The documented last decimal component is the sequence within this WSS.
  * A high-water mark rejects late events without retaining an unbounded ID list. */
 static int round_sequence(const char *id, unsigned *sequence)
@@ -540,7 +540,7 @@ static int duplex_round(const cJSON *root, const cJSON *type, const cJSON *conte
     }
     /* A preconnected device has no active local dialogue yet. In particular,
      * a server-side greeting must not open the playback gate before wake. */
-    if (!xc_duplex_mic_active() || !ws->uploaded) {
+    if (!cc_duplex_mic_active() || !ws->uploaded) {
         return 0;
     }
     if (string_eq(type, "ASR")) {
@@ -596,7 +596,7 @@ static int duplex_round(const cJSON *root, const cJSON *type, const cJSON *conte
             ws->accept_audio = 0;
         }
         if (stop) {
-            xc_reply_interrupt();
+            cc_reply_interrupt();
             ws->has_playback = 0;
         }
         printf("[JD-WS] RX CALL_AGENT_INTERRUPTED roundId=%s action=%s\n",
@@ -629,7 +629,7 @@ static int duplex_round(const cJSON *root, const cJSON *type, const cJSON *conte
     if (tts && !ws->tts_done) {
         ws->tts_done = 1;
         ws->accept_audio = 0;
-        if (ws->reply_packets && xc_reply_play()) {
+        if (ws->reply_packets && cc_reply_play()) {
             return fail("reply_play");
         }
     }
@@ -644,15 +644,15 @@ static int duplex_round(const cJSON *root, const cJSON *type, const cJSON *conte
 static int duplex_audio(void)
 {
     /* S4 stops capture before release powers off the still-connected modem. */
-    if (!ws->accept_audio || !xc_duplex_mic_active()) {
+    if (!ws->accept_audio || !cc_duplex_mic_active()) {
         return 0;
     }
     if (ws->has_playback && ws->playback_index != ws->round_index) {
         /* Leave a normal sealed reply playing up to the first new audio. */
-        xc_reply_interrupt();
+        cc_reply_interrupt();
         ws->has_playback = 0;
     }
-    if (!ws->message_size || xc_reply_append((unsigned char *)ws->message, ws->message_size)) {
+    if (!ws->message_size || cc_reply_append((unsigned char *)ws->message, ws->message_size)) {
         return fail("reply_packet");
     }
     ws->has_playback = 1;
@@ -760,7 +760,7 @@ static int event(const cJSON *root)
         return 0;
     }
     if (!string_eq(FIELD(root, "requestId"), ws->request_id)) {
-#if XC_JOY_DUPLEX
+#if CC_JOY_DUPLEX
         if (ws->source == DUPLEX_MIC && ws->stage == UPLOAD) {
             if (string_eq(kind, "TTS_SENTENCE_START")) {
                 ws->accept_audio = 0;
@@ -771,7 +771,7 @@ static int event(const cJSON *root)
         return fail("request_id");
     }
     if (!defaults && !updated) {
-#if XC_JOY_DUPLEX
+#if CC_JOY_DUPLEX
         if (ws->source == DUPLEX_MIC) {
             return duplex_round(root, type, content, kind);
         }
@@ -847,7 +847,7 @@ static int finish_frame(void)
         if (ws->fin) {
             int rc = 0;
             if (ws->message_opcode == 2) {
-#if XC_JOY_DUPLEX
+#if CC_JOY_DUPLEX
                 if (ws->source == DUPLEX_MIC && ws->stage == UPLOAD) {
                     rc = duplex_audio();
                 } else
@@ -856,7 +856,7 @@ static int finish_frame(void)
                     if (ws->stage != WAIT_REPLY || ws->tts_done) {
                         return fail("reply_order");
                     }
-                    if (!ws->message_size || xc_reply_append((unsigned char *)ws->message, ws->message_size)) {
+                    if (!ws->message_size || cc_reply_append((unsigned char *)ws->message, ws->message_size)) {
                         return fail("reply_packet");
                     }
                     ++ws->reply_packets;
@@ -937,7 +937,7 @@ static int frame_byte(unsigned char byte)
     return finish_frame();
 }
 
-int xc_ws_feed(const unsigned char *data, unsigned len)
+int cc_ws_feed(const unsigned char *data, unsigned len)
 {
     if (!ws || failure || (!data && len)) {
         return -1;

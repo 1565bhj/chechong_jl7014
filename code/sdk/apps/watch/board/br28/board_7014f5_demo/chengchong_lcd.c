@@ -1,13 +1,13 @@
 #include "app_config.h"
 
-#ifdef CONFIG_BOARD_XIANCHONG
+#ifdef CONFIG_BOARD_CHENGCHONG
 #include "system/includes.h"
 #include "asm/gpio.h"
 #include "asm/spi.h"
 #include "asm/timer.h"
-#include "xianchong_lcd.h"
+#include "chengchong_lcd.h"
 
-#if TCFG_XC_LCD_ENABLE
+#if TCFG_CC_LCD_ENABLE
 
 enum { WIDTH = 240, HEIGHT = 296, ROWS_PER_TICK = 4, DRAW_PERIOD_MS = 10 };
 /* Use the controller setting from the photographed V1.1 bring-up build. */
@@ -64,9 +64,9 @@ static u16 wait_ms;
 /* The caller holds CS low through the command and all of its data. */
 static int send_command(u8 cmd, const u8 *data, unsigned count)
 {
-    gpio_set_output_value(TCFG_XC_LCD_DC, 0);
+    gpio_set_output_value(TCFG_CC_LCD_DC, 0);
     int err = spi_send_byte(SPI1, cmd);
-    gpio_set_output_value(TCFG_XC_LCD_DC, 1);
+    gpio_set_output_value(TCFG_CC_LCD_DC, 1);
     for (unsigned i = 0; !err && i < count; ++i) {
         err = spi_send_byte(SPI1, data[i]);
     }
@@ -156,11 +156,11 @@ static void release_bus(void)
     }
 }
 
-void xianchong_lcd_stop(void)
+void chengchong_lcd_stop(void)
 {
     release_bus();
-    gpio_direction_output(TCFG_XC_LCD_BACKLIGHT, 0);
-    gpio_direction_output(TCFG_XC_LCD_RESET, 0);
+    gpio_direction_output(TCFG_CC_LCD_BACKLIGHT, 0);
+    gpio_direction_output(TCFG_CC_LCD_RESET, 0);
 }
 
 static void lcd_tick(void *priv)
@@ -173,11 +173,11 @@ static void lcd_tick(void *priv)
         return;
     }
     if (phase != RELEASE_RESET) {
-        gpio_set_output_value(TCFG_XC_LCD_CS, 0);
+        gpio_set_output_value(TCFG_CC_LCD_CS, 0);
     }
     switch (phase) {
     case RELEASE_RESET:
-        gpio_set_output_value(TCFG_XC_LCD_RESET, 1);
+        gpio_set_output_value(TCFG_CC_LCD_RESET, 1);
         phase = WAKE_PANEL;
         delay = 120;
         break;
@@ -200,16 +200,16 @@ static void lcd_tick(void *priv)
         err = draw_rows();
         break;
     }
-    gpio_set_output_value(TCFG_XC_LCD_CS, 1);
+    gpio_set_output_value(TCFG_CC_LCD_CS, 1);
     if (err) {
         printf("[LCD] SPI error %d at row %u\n", err, next_row);
-        xianchong_lcd_stop();
+        chengchong_lcd_stop();
         return;
     }
     if (next_row == HEIGHT) {
         printf("[LCD] frame sent: %s\n", frame_names[frame]);
         if (frame == RED) {
-            gpio_set_output_value(TCFG_XC_LCD_BACKLIGHT, 1);
+            gpio_set_output_value(TCFG_CC_LCD_BACKLIGHT, 1);
         }
         if (frame == CHART) {
             release_bus();        /* panel RAM keeps the last image */
@@ -223,15 +223,15 @@ static void lcd_tick(void *priv)
     wait_ms = delay;
 }
 
-void xianchong_lcd_start(void)
+void chengchong_lcd_start(void)
 {
     if (timer_id) {
         return;
     }
-    gpio_direction_output(TCFG_XC_LCD_BACKLIGHT, 0);
-    gpio_direction_output(TCFG_XC_LCD_CS, 1);
-    gpio_direction_output(TCFG_XC_LCD_DC, 1);
-    gpio_direction_output(TCFG_XC_LCD_RESET, 0);
+    gpio_direction_output(TCFG_CC_LCD_BACKLIGHT, 0);
+    gpio_direction_output(TCFG_CC_LCD_CS, 1);
+    gpio_direction_output(TCFG_CC_LCD_DC, 1);
+    gpio_direction_output(TCFG_CC_LCD_RESET, 0);
     if (spi_open(SPI1)) {
         puts("[LCD] SPI1 open failed\n");
         return;
@@ -245,7 +245,7 @@ void xianchong_lcd_start(void)
     timer_id = sys_timer_add(NULL, lcd_tick, DRAW_PERIOD_MS);
     if (!timer_id) {
         puts("[LCD] timer allocation failed\n");
-        xianchong_lcd_stop();
+        chengchong_lcd_stop();
         return;
     }
     printf("[LCD] JD9853 240x296 SPI1 4MHz MADCTL=0x%02x pixel-map=direct-rgb565\n",
@@ -253,15 +253,15 @@ void xianchong_lcd_start(void)
 }
 #else
 /* Keep the existing application calls valid without touching LCD reset/PG3. */
-void xianchong_lcd_start(void)
+void chengchong_lcd_start(void)
 {
-    gpio_direction_output(TCFG_XC_LCD_BACKLIGHT, 0);
+    gpio_direction_output(TCFG_CC_LCD_BACKLIGHT, 0);
     puts("[LCD] disabled for GPS UART2 test; PG3 released\n");
 }
 
-void xianchong_lcd_stop(void)
+void chengchong_lcd_stop(void)
 {
-    gpio_direction_output(TCFG_XC_LCD_BACKLIGHT, 0);
+    gpio_direction_output(TCFG_CC_LCD_BACKLIGHT, 0);
 }
-#endif // TCFG_XC_LCD_ENABLE
-#endif // CONFIG_BOARD_XIANCHONG
+#endif // TCFG_CC_LCD_ENABLE
+#endif // CONFIG_BOARD_CHENGCHONG

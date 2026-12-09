@@ -1,25 +1,25 @@
-#ifndef XIANCHONG_JOY_WS_H
-#define XIANCHONG_JOY_WS_H
+#ifndef CHENGCHONG_JOY_WS_H
+#define CHENGCHONG_JOY_WS_H
 
 /* The ML307Y transport copies outgoing bytes before returning (0 on success).
  * Call from one task, on a verified TLS connection to ws.joyinside.com.
  * Poll only when the TX queue and its in-flight modem write are empty.
  * Fixed and recorded questions queue a normal close after their single round. */
-int xc_ws_start(const char *bot_id, const char *token,
+int cc_ws_start(const char *bot_id, const char *token,
                 int (*queue_tx)(const unsigned char *, unsigned));
 /* The caller retains the encoded microphone recording for the session. */
-int xc_ws_start_mic(const char *bot_id, const char *token,
+int cc_ws_start_mic(const char *bot_id, const char *token,
                     int (*queue_tx)(const unsigned char *, unsigned));
-/* XC_JOY_DUPLEX keeps a single negotiated WSS for continuous cloud VAD.
+/* CC_JOY_DUPLEX keeps a single negotiated WSS for continuous cloud VAD.
  * Poll once ready for peer heartbeat even in standby. Local wake opens capture
  * and enables dialogue audio across round boundaries and TTS output. */
-int xc_ws_start_duplex(const char *bot_id, const char *token,
+int cc_ws_start_duplex(const char *bot_id, const char *token,
                        int (*queue_tx)(const unsigned char *, unsigned));
-int xc_ws_duplex_ready(void);
-int xc_ws_poll(unsigned now_ms); /* -1 error, 0 waiting or one frame queued */
-int xc_ws_question_finished(void); /* CLIENT_AUDIO_FINISH successfully queued */
-int xc_ws_feed(const unsigned char *data, unsigned len); /* -1 error, 0 waiting, 1 complete */
-const char *xc_ws_error(void);
-void xc_ws_free(void);
+int cc_ws_duplex_ready(void);
+int cc_ws_poll(unsigned now_ms); /* -1 error, 0 waiting or one frame queued */
+int cc_ws_question_finished(void); /* CLIENT_AUDIO_FINISH successfully queued */
+int cc_ws_feed(const unsigned char *data, unsigned len); /* -1 error, 0 waiting, 1 complete */
+const char *cc_ws_error(void);
+void cc_ws_free(void);
 
 #endif

@@ -1,6 +1,6 @@
 #include "app_config.h"
 
-#ifdef CONFIG_BOARD_XIANCHONG
+#ifdef CONFIG_BOARD_CHENGCHONG
 #include "system/includes.h"
 #include "../uart_v1.h"
 
@@ -8,9 +8,9 @@
  * Supply and enable the module before starting reception.
  *
  * Explicit entry point (call from one application task after UART allocation):
- *     int xianchong_gps_uart_init(int uart_num, u16 rx_pin);
+ *     int chengchong_gps_uart_init(int uart_num, u16 rx_pin);
  *
- * TCFG_GPS_UART_TEST_ENABLE starts UART2 reception automatically, with ASR
+ * TCFG_GPS_ENABLE starts UART2 reception automatically, with ASR
  * disabled by the board config. Otherwise call this entry point explicitly
  * after arranging a free UART AND RX pin. An occupied UART is never closed
  * or reconfigured here. Test mode only receives; supply/enable GPS externally.
@@ -414,7 +414,7 @@ static void gps_uart_worker(void *priv)
 /* Returns 0 after RX and its worker start, or a negative error. Serialize
  * startup calls. Once started, reception continues until a driver error.
  */
-int xianchong_gps_uart_init(int uart_num, u16 rx_pin)
+int chengchong_gps_uart_init(int uart_num, u16 rx_pin)
 {
     if (uart_num < 0 || uart_num >= HW_UART_NUM || rx_pin >= IO_MAX_NUM) {
         puts("[GPS] invalid UART number or RX pin\n");
@@ -456,7 +456,7 @@ int xianchong_gps_uart_init(int uart_num, u16 rx_pin)
         return err;
     }
     gps_uart = port;
-    err = os_task_create(gps_uart_worker, NULL, 1, 512, 0, "xc_gps_rx");
+    err = os_task_create(gps_uart_worker, NULL, 1, 512, 0, "cc_gps_rx");
     if (err) {
         printf("[GPS] RX worker creation failed: %d\n", err);
         uart_deinit(port);
@@ -468,19 +468,19 @@ int xianchong_gps_uart_init(int uart_num, u16 rx_pin)
     return 0;
 }
 
-#if defined(TCFG_GPS_UART_TEST_ENABLE) && TCFG_GPS_UART_TEST_ENABLE
+#if defined(TCFG_GPS_ENABLE) && TCFG_GPS_ENABLE
 #if defined(TCFG_ASR_UART_ENABLE) && TCFG_ASR_UART_ENABLE
 #error "GPS UART2 test requires ASR UART disabled"
 #endif
-#if TCFG_XC_LCD_ENABLE && TCFG_GPS_UART_TEST_RX_PORT == TCFG_XC_LCD_RESET
+#if TCFG_CC_LCD_ENABLE && TCFG_GPS_UART_RX_PORT == TCFG_CC_LCD_RESET
 #error "GPS RX conflicts with LCD reset; disable LCD or select another RX pin"
 #endif
 
 static int gps_uart_test_init(void)
 {
     printf("[GPS] TEST starting: UART2 RX pin=%u, 9600 8N1; ASR disabled\n",
-           (unsigned)TCFG_GPS_UART_TEST_RX_PORT);
-    return xianchong_gps_uart_init(UART_NUM_2, TCFG_GPS_UART_TEST_RX_PORT);
+           (unsigned)TCFG_GPS_UART_RX_PORT);
+    return chengchong_gps_uart_init(UART_NUM_2, TCFG_GPS_UART_RX_PORT);
 }
 
 late_initcall(gps_uart_test_init);

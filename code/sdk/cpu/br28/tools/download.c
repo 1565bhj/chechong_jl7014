@@ -76,11 +76,11 @@ fi
 
 host-client -project ${NICKNAME}$2_${APP_CASE} -f ${files}
 
-#elif defined(CONFIG_BOARD_XIANCHONG)
+#elif defined(CONFIG_BOARD_CHENGCHONG)
 
 @echo off
 cd /d "%~dp0"
-"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "download\watch\package_xianchong.ps1"
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File "download\watch\package_chengchong.ps1"
 exit /b %errorlevel%
 
 #else

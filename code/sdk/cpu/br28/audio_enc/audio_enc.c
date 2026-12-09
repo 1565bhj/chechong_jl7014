@@ -674,7 +674,7 @@ void audio_encoder_task1_close(void)
 #endif
 
 //////////////////////////////////////////////////////////////////////////////
-#ifdef CONFIG_BOARD_XIANCHONG
+#ifdef CONFIG_BOARD_CHENGCHONG
 static OS_MUTEX adc_owner_mutex;
 #endif
 
@@ -682,7 +682,7 @@ int audio_enc_init()
 {
     printf("audio_enc_init\n");
 
-#ifdef CONFIG_BOARD_XIANCHONG
+#ifdef CONFIG_BOARD_CHENGCHONG
     os_mutex_create(&adc_owner_mutex);
 #endif
     audio_adc_init(&adc_hdl, &adc_data);
@@ -925,7 +925,7 @@ static void audio_adc_mode_output_handler(void *priv, s16 *data, int len)
     }
 }
 
-#ifdef CONFIG_BOARD_XIANCHONG
+#ifdef CONFIG_BOARD_CHENGCHONG
 static struct audio_adc_output_hdl *pair_output;
 
 // Called with adc_owner_mutex held. Unregistration waits for the IRQ callback.
@@ -938,7 +938,7 @@ static void close_adc_pair(void)
     pair_output = NULL;
 }
 
-int xianchong_adc_pair_open(struct audio_adc_output_hdl *output, u16 sample_rate, u8 mic_gain, u8 ref_gain)
+int chengchong_adc_pair_open(struct audio_adc_output_hdl *output, u16 sample_rate, u8 mic_gain, u8 ref_gain)
 {
     if (!adc_mode_hdl || !output || !output->handler) {
         return -EINVAL;
@@ -993,7 +993,7 @@ done:
     return err;
 }
 
-void xianchong_adc_pair_close(struct audio_adc_output_hdl *output)
+void chengchong_adc_pair_close(struct audio_adc_output_hdl *output)
 {
     os_mutex_pend(&adc_owner_mutex, 0);
     if (output && pair_output == output) {
@@ -1176,7 +1176,7 @@ static int audio_adc_mode_open_channels(void)
 
 static int audio_adc_mode_open(void)
 {
-#ifdef CONFIG_BOARD_XIANCHONG
+#ifdef CONFIG_BOARD_CHENGCHONG
     os_mutex_pend(&adc_owner_mutex, 0);
     if (pair_output) {
         struct audio_adc_output_hdl *output = pair_output;
@@ -1185,7 +1185,7 @@ static int audio_adc_mode_open(void)
     }
 #endif
     int ret = audio_adc_mode_open_channels();
-#ifdef CONFIG_BOARD_XIANCHONG
+#ifdef CONFIG_BOARD_CHENGCHONG
     os_mutex_post(&adc_owner_mutex);
 #endif
     return ret;
@@ -1231,11 +1231,11 @@ static int audio_adc_mode_close_channels(u8 force)
 
 static int audio_adc_mode_close(u8 force)
 {
-#ifdef CONFIG_BOARD_XIANCHONG
+#ifdef CONFIG_BOARD_CHENGCHONG
     os_mutex_pend(&adc_owner_mutex, 0);
 #endif
     int ret = audio_adc_mode_close_channels(force);
-#ifdef CONFIG_BOARD_XIANCHONG
+#ifdef CONFIG_BOARD_CHENGCHONG
     os_mutex_post(&adc_owner_mutex);
 #endif
     return ret;

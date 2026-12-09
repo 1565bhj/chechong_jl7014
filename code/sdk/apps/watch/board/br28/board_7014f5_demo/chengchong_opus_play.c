@@ -1,6 +1,6 @@
 #include "app_config.h"
 
-#ifdef CONFIG_BOARD_XIANCHONG
+#ifdef CONFIG_BOARD_CHENGCHONG
 #include "system/includes.h"
 #include "asm/timer.h"
 #include "app_main.h"
@@ -8,12 +8,12 @@
 #include "audio_dec/audio_dec.h"
 #include "audio_dec/audio_dec_bt.h"
 #include "tone_player.h"
-#include "xianchong_joy_config.h"
-#include "xianchong_mic_capture.h"
-#if XC_JOY_DUPLEX
-#include "xianchong_voice_input.h"
+#include "chengchong_joy_config.h"
+#include "chengchong_mic_capture.h"
+#if CC_JOY_DUPLEX
+#include "chengchong_voice_input.h"
 #endif
-#include "xianchong_opus_play.h"
+#include "chengchong_opus_play.h"
 
 /* BR28 SDK profile 1 expects an 80-byte SILK packet and outputs 16 kHz PCM. */
 struct __OPUSLIB_DEC_OPS {
@@ -30,7 +30,7 @@ enum {
     MAX_REPLY_PACKETS = 1500 /* 30 seconds at 20 ms */
 };
 static const u8 phrase[][CLOUD_PACKET_BYTES] = {
-#include "xianchong_joyinside_reply.inc"
+#include "chengchong_joyinside_reply.inc"
 };
 #define PACKET_COUNT (sizeof(phrase) / sizeof(phrase[0]))
 
@@ -152,7 +152,7 @@ static void finish(const char *result)
     free(p);
 }
 
-void xc_reply_abort(void)
+void cc_reply_abort(void)
 {
     if (playing && playing->mode == STREAM_REPLY) {
         finish("aborted");
@@ -162,14 +162,14 @@ void xc_reply_abort(void)
     memset(&receiving, 0, sizeof(receiving));
 }
 
-void xc_reply_interrupt(void)
+void cc_reply_interrupt(void)
 {
     /* COMPLETE can precede the last audible frame. A barge-in also cancels
      * that sealed reply, while leaving local samples and the microphone alone. */
     if (playing && playing->mode != PLAY_SAMPLE) {
         finish("interrupted");
     }
-    xc_reply_abort();
+    cc_reply_abort();
 }
 
 static void play_tick(void *priv)
@@ -267,12 +267,12 @@ static int other_audio_busy(int cloud_reply)
     if (app_var.goto_poweroff_flag || tone_get_status() || bt_audio_is_running()) {
         return 1;
     }
-#if XC_JOY_DUPLEX
-    if (cloud_reply && xc_duplex_mic_active()) {
+#if CC_JOY_DUPLEX
+    if (cloud_reply && cc_duplex_mic_active()) {
         return 0;
     }
 #endif
-    return xianchong_mic_capture_busy();
+    return chengchong_mic_capture_busy();
 }
 
 static int start_playback(enum play_mode mode)
@@ -324,11 +324,11 @@ static int start_playback(enum play_mode mode)
 static int reject_reply(const char *reason, unsigned bytes)
 {
     printf("[OPUS-PLAY] ABORT source=joyinside_live reason=%s packet_bytes=%u\n", reason, bytes);
-    xc_reply_abort();
+    cc_reply_abort();
     return -1;
 }
 
-int xc_reply_append(const unsigned char *packet, unsigned bytes)
+int cc_reply_append(const unsigned char *packet, unsigned bytes)
 {
     if (stream_failed) {
         return reject_reply("stream_failed", bytes);
@@ -338,8 +338,8 @@ int xc_reply_append(const unsigned char *packet, unsigned bytes)
     }
     struct reply_buffer *queue = playing ? &playing->audio : &receiving;
     u32 pending = queue->count;
-#if XC_JOY_DUPLEX
-    if (playing && xc_duplex_mic_active()) {
+#if CC_JOY_DUPLEX
+    if (playing && cc_duplex_mic_active()) {
         pending -= playing->index;
     }
 #endif
@@ -377,7 +377,7 @@ int xc_reply_append(const unsigned char *packet, unsigned bytes)
         }
     }
     queue->count++;
-#if XC_JOY_LIVE_MIC
+#if CC_JOY_LIVE_MIC
     if (queue->count == 1) {
         puts("[OPUS-PLAY] FIRST_PACKET source=joyinside_live\n");
     }
@@ -388,7 +388,7 @@ int xc_reply_append(const unsigned char *packet, unsigned bytes)
     return 0;
 }
 
-int xc_reply_play(void)
+int cc_reply_play(void)
 {
     if (stream_failed) {
         return reject_reply("stream_failed", 0);
@@ -409,7 +409,7 @@ int xc_reply_play(void)
     return 0;
 }
 
-int xianchong_opus_play_start(void)
+int chengchong_opus_play_start(void)
 {
     if (receiving.count || playing || stream_failed || other_audio_busy(0)) {
         return -1;
@@ -417,14 +417,14 @@ int xianchong_opus_play_start(void)
     return start_playback(PLAY_SAMPLE);
 }
 
-int xianchong_opus_play_busy(void)
+int chengchong_opus_play_busy(void)
 {
     return playing || receiving.count;
 }
 
-void xianchong_opus_play_stop(void)
+void chengchong_opus_play_stop(void)
 {
-    xc_reply_abort();
+    cc_reply_abort();
     finish("stopped");
 }
 #endif

@@ -102,8 +102,8 @@
 #endif
 
 //uboot and ota.bin串口tx
-/* On Xianchong V1.1 S4 grounds PB2, including while the bootloader is running. */
-#if !defined(CONFIG_UBOOT_DEBUG_PIN) && !defined(CONFIG_BOARD_XIANCHONG)
+/* On Chengchong V1.1 S4 grounds PB2, including while the bootloader is running. */
+#if !defined(CONFIG_UBOOT_DEBUG_PIN) && !defined(CONFIG_BOARD_CHENGCHONG)
 #define CONFIG_UBOOT_DEBUG_PIN                  PB02
 #endif
 

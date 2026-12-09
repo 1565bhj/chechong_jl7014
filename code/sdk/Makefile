@@ -708,15 +708,15 @@ c_SRC_FILES := \
 	apps/watch/aec/br28/audio_aec_dms.c \
 	apps/watch/aec/br28/audio_aec_online.c \
 	apps/watch/app_main.c \
-	apps/watch/board/br28/board_7014f5_demo/xianchong_asr_uart.c \
-	apps/watch/board/br28/board_7014f5_demo/xianchong_gps_uart.c \
-	apps/watch/board/br28/board_7014f5_demo/xianchong_lcd.c \
-	apps/watch/board/br28/board_7014f5_demo/xianchong_joy_auth.c \
-	apps/watch/board/br28/board_7014f5_demo/xianchong_joy_ws.c \
-	apps/watch/board/br28/board_7014f5_demo/xianchong_modem_probe.c \
-	apps/watch/board/br28/board_7014f5_demo/xianchong_mic_capture.c \
-	apps/watch/board/br28/board_7014f5_demo/xianchong_opus_play.c \
-	apps/watch/board/br28/board_7014f5_demo/xianchong_residual_echo.c \
+	apps/watch/board/br28/board_7014f5_demo/chengchong_asr_uart.c \
+	apps/watch/board/br28/board_7014f5_demo/chengchong_gps_uart.c \
+	apps/watch/board/br28/board_7014f5_demo/chengchong_lcd.c \
+	apps/watch/board/br28/board_7014f5_demo/chengchong_joy_auth.c \
+	apps/watch/board/br28/board_7014f5_demo/chengchong_joy_ws.c \
+	apps/watch/board/br28/board_7014f5_demo/chengchong_modem_probe.c \
+	apps/watch/board/br28/board_7014f5_demo/chengchong_mic_capture.c \
+	apps/watch/board/br28/board_7014f5_demo/chengchong_opus_play.c \
+	apps/watch/board/br28/board_7014f5_demo/chengchong_residual_echo.c \
 	apps/watch/board/br28/board_7012a7_demo/board_7012a7_demo.c \
 	apps/watch/board/br28/board_7012a7_demo/key_table/adkey_table.c \
 	apps/watch/board/br28/board_7012a7_demo/key_table/iokey_table.c \
@@ -1404,7 +1404,7 @@ endif
 # The live 16 kHz residual echo kernel runs twice per 16 ms ADC block.
 # Optimize this board-local hot path for execution time; keep the vendor SDK
 # size-optimized.
-$(BUILD_DIR)/apps/watch/board/br28/board_7014f5_demo/xianchong_residual_echo.c.o: CFLAGS += -O2
+$(BUILD_DIR)/apps/watch/board/br28/board_7014f5_demo/chengchong_residual_echo.c.o: CFLAGS += -O2
 
 $(BUILD_DIR)/%.c.o : %.c
 	$(info +CC $<)

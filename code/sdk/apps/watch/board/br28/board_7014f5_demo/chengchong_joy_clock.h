@@ -1,9 +1,9 @@
-#ifndef XIANCHONG_JOY_CLOCK_H
-#define XIANCHONG_JOY_CLOCK_H
+#ifndef CHENGCHONG_JOY_CLOCK_H
+#define CHENGCHONG_JOY_CLOCK_H
 
 #include <string.h>
 
-static int xc_joy_clock_pair(const char *p)
+static int cc_joy_clock_pair(const char *p)
 {
     if (p[0] < '0' || p[0] > '9' || p[1] < '0' || p[1] > '9') {
         return -1;
@@ -13,7 +13,7 @@ static int xc_joy_clock_pair(const char *p)
 
 /* ML307Y AT guide 6.5/6.7: mode 2 reports GMT even when CCLK includes the
  * local zone. Mode 1 reports local wall time. Mode 0 disables network updates. */
-static int xc_joy_clock_parse(const char *line, unsigned ctzu, unsigned long long *utc_ms)
+static int cc_joy_clock_parse(const char *line, unsigned ctzu, unsigned long long *utc_ms)
 {
     static const unsigned char month_days[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
     if (!line || !utc_ms || (ctzu != 1 && ctzu != 2) || strncmp(line, "+CCLK:", 6)) {
@@ -27,8 +27,8 @@ static int xc_joy_clock_parse(const char *line, unsigned ctzu, unsigned long lon
         p[8] != ',' || p[11] != ':' || p[14] != ':') {
         return -1;
     }
-    int yy = xc_joy_clock_pair(p), month = xc_joy_clock_pair(p + 3), day = xc_joy_clock_pair(p + 6);
-    int hour = xc_joy_clock_pair(p + 9), minute = xc_joy_clock_pair(p + 12), second = xc_joy_clock_pair(p + 15);
+    int yy = cc_joy_clock_pair(p), month = cc_joy_clock_pair(p + 3), day = cc_joy_clock_pair(p + 6);
+    int hour = cc_joy_clock_pair(p + 9), minute = cc_joy_clock_pair(p + 12), second = cc_joy_clock_pair(p + 15);
     // The modem's two-digit years cover 1970..2069. JD requires a 13-digit epoch.
     if (yy < 1 || yy >= 70 || month < 1 || month > 12 || hour < 0 || hour > 23 ||
         minute < 0 || minute > 59 || second < 0 || second > 59) {
@@ -43,7 +43,7 @@ static int xc_joy_clock_parse(const char *line, unsigned ctzu, unsigned long lon
     int quarter_hours = 0;
     if (*p == '+' || *p == '-') {
         int sign = *p++ == '-' ? -1 : 1;
-        int quarters = xc_joy_clock_pair(p);
+        int quarters = cc_joy_clock_pair(p);
         if (quarters < 0 || quarters > (sign < 0 ? 48 : 56)) {
             return -1;
         }

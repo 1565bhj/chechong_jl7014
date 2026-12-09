@@ -5,7 +5,7 @@
 
 #ifdef CONFIG_BOARD_7014F5_DEMO
 
-#ifdef CONFIG_BOARD_XIANCHONG
+#ifdef CONFIG_BOARD_CHENGCHONG
 #define TCFG_FUNC_TINY_ENABLE                1
 #else
 #define TCFG_FUNC_TINY_ENABLE				0 // 功能精简。关闭UI、本地播放、蓝牙发射、宜动健康APP等相关功能
@@ -74,13 +74,13 @@
 #define TCFG_HW_SPI1_PORT_CLK   IO_PORTA_07
 #define TCFG_HW_SPI1_PORT_DO    IO_PORTA_08
 #define TCFG_HW_SPI1_PORT_DI    NO_CONFIG_PORT
-#ifdef CONFIG_BOARD_XIANCHONG
+#ifdef CONFIG_BOARD_CHENGCHONG
 #define TCFG_HW_SPI1_BAUD       4000000L
 #define TCFG_HW_SPI1_MODE       SPI_MODE_UNIDIR_1BIT
-#define TCFG_XC_LCD_CS          IO_PORTG_04
-#define TCFG_XC_LCD_DC          IO_PORTA_10
-#define TCFG_XC_LCD_RESET       IO_PORTG_03
-#define TCFG_XC_LCD_BACKLIGHT   IO_PORTG_01
+#define TCFG_CC_LCD_CS          IO_PORTG_04
+#define TCFG_CC_LCD_DC          IO_PORTA_10
+#define TCFG_CC_LCD_RESET       IO_PORTG_03
+#define TCFG_CC_LCD_BACKLIGHT   IO_PORTG_01
 #else
 #define TCFG_HW_SPI1_BAUD		24000000L
 #define TCFG_HW_SPI1_MODE		SPI_MODE_BIDIR_1BIT
@@ -492,7 +492,7 @@ DAC硬件上的连接方式,可选的配置：
 #define TCFG_CALL_USE_DIGITAL_VOLUME		0
 
 /*MIC模式配置:单端隔直电容模式/差分隔直电容模式/单端省电容模式*/
-#ifdef CONFIG_BOARD_XIANCHONG
+#ifdef CONFIG_BOARD_CHENGCHONG
 // M+/M- are AC coupled to PA1/PA2; PA0 supplies the external bias resistor.
 #define TCFG_AUDIO_MIC_MODE                 AUDIO_MIC_CAP_DIFF_MODE
 #else
@@ -1616,9 +1616,9 @@ DAC硬件上的连接方式,可选的配置：
 #endif//TCFG_AEC_ENABLE
 #endif
 
-#ifdef CONFIG_BOARD_XIANCHONG
+#ifdef CONFIG_BOARD_CHENGCHONG
 #define TCFG_POWER_HOLD_PORT                IO_PORTC_00
-#define TCFG_POWER_KEY_PORT                 IO_PORTB_02  // V1.1 U1 pin 10, net still labelled PB1/ADKEY
+#define TCFG_POWER_KEY_PORT                 IO_PORTB_01  // V1.1 U1 pin 10, net still labelled PB1/ADKEY
 #define TCFG_POWER_KEY_DEBOUNCE_MS          40
 #define TCFG_POWER_KEY_HOLD_MS              2000
 
@@ -1633,20 +1633,20 @@ DAC硬件上的连接方式,可选的配置：
  * 两种方式下关机都会在 board_set_soft_poweroff() 中释放 TCFG_POWER_HOLD_PORT，
  * 由 R6 下拉 Q3 基极、R10 拉回 Q4 栅极，最终断开 VBAT。
  */
-#define TCFG_POWER_KEY_ONOFF_ENABLE         1
+#define TCFG_POWER_KEY_ONOFF_ENABLE         0
 // GPS test owns UART2 / PG3 (the LCD reset pin). Set to 0 to restore ASR/LCD.
 // Disconnect WTK6900P TX before wiring GPS TXD0; do not join two TX outputs.
 // The GPS module must be powered/enabled externally; no GPS EN GPIO is driven.
-#define TCFG_GPS_UART_TEST_ENABLE           1
-#define TCFG_GPS_UART_TEST_RX_PORT          IO_PORTG_03
-#define TCFG_ASR_UART_ENABLE                (!TCFG_GPS_UART_TEST_ENABLE)
-#define TCFG_XC_LCD_ENABLE                  (!TCFG_GPS_UART_TEST_ENABLE)
+#define TCFG_GPS_ENABLE                     0
+#define TCFG_GPS_UART_RX_PORT               IO_PORTG_03
+#define TCFG_ASR_UART_ENABLE                (!TCFG_GPS_ENABLE)
+#define TCFG_CC_LCD_ENABLE                  (!TCFG_GPS_ENABLE)
 #define TCFG_ASR_UART_RX_PORT               IO_PORTA_06
 #define TCFG_ASR_UART_BAUDRATE              9600
 #undef TCFG_UART0_TX_PORT
-#define TCFG_UART0_TX_PORT                  IO_PORT_DP
+#define TCFG_UART0_TX_PORT                  IO_PORTA_09
 #undef TCFG_UART0_BAUDRATE
-#define TCFG_UART0_BAUDRATE                 115200
+#define TCFG_UART0_BAUDRATE                 1000000
 #undef TCFG_LOWPOWER_LOWPOWER_SEL
 #define TCFG_LOWPOWER_LOWPOWER_SEL          0
 #undef TCFG_IOKEY_ENABLE
