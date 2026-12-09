@@ -114,22 +114,22 @@ void audio_aec_output_sel(CVP_OUTPUT_ENUM sel, u8 agc);
 */
 int audio_aec_init(u16 sample_rate);
 
-#ifdef CONFIG_BOARD_CHENGCHONG
+#ifdef CONFIG_BOARD_CHECHONG
 /* Task context only. Feed consecutive 16 kHz mono frames to one session.
  * mic and ref are synchronous ADC inputs. out is a separate frame buffer.
  * A phone call can preempt the session; open/process return 0 on success. */
-#define CHENGCHONG_AEC_FRAME_SAMPLES 256
-struct chengchong_aec_status {
+#define CHECHONG_AEC_FRAME_SAMPLES 256
+struct chechong_aec_status {
     int converged;
     float main_erle_db;
     float shadow_erle_db;
 };
-int chengchong_aec_open(void);
-int chengchong_aec_process(s16 *mic, s16 *ref, s16 *out);
+int chechong_aec_open(void);
+int chechong_aec_process(s16 *mic, s16 *ref, s16 *out);
 /* Optional vendor diagnostics for this frame, populated on success. */
-int chengchong_aec_process_with_status(s16 *mic, s16 *ref, s16 *out,
-                                      struct chengchong_aec_status *status);
-void chengchong_aec_close(void);
+int chechong_aec_process_with_status(s16 *mic, s16 *ref, s16 *out,
+                                      struct chechong_aec_status *status);
+void chechong_aec_close(void);
 #endif
 
 /*

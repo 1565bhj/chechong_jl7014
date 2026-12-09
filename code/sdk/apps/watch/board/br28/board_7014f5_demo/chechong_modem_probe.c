@@ -1,20 +1,20 @@
 #include "app_config.h"
 
-#ifdef CONFIG_BOARD_CHENGCHONG
+#ifdef CONFIG_BOARD_CHECHONG
 #include "system/includes.h"
 #include "asm/power/p11.h"
 #include "../uart_v1.h"
-#include "chengchong_joy_config.h"
+#include "chechong_joy_config.h"
 #if CC_JOY_DEVICE_AUTH
 #include "app_main.h"
-#include "chengchong_joy_clock.h"
-#include "chengchong_joy_auth.h"
-#include "chengchong_joy_ws.h"
-#include "chengchong_opus_play.h"
+#include "chechong_joy_clock.h"
+#include "chechong_joy_auth.h"
+#include "chechong_joy_ws.h"
+#include "chechong_opus_play.h"
 #endif
 #if CC_JOY_LIVE_MIC
-#include "chengchong_dialog.h"
-#include "chengchong_voice_input.h"
+#include "chechong_dialog.h"
+#include "chechong_voice_input.h"
 #endif
 
 // U3 main UART0 is on the 1.8 V side of Q1/Q8. JL UART0 and UART2
@@ -264,7 +264,7 @@ static void dialog_ready(void)
 }
 #endif
 
-void chengchong_dialog_wake(void)
+void chechong_dialog_wake(void)
 {
 #if CC_JOY_DUPLEX
     if (dialog_state == DIALOG_OFF || app_var.goto_poweroff_flag || wake_pending ||
@@ -494,7 +494,7 @@ static void finish_probe(const char *reason)
             printf("[JD-DUPLEX] PRECONNECT retry_ms=%u mic=off\n", retry_delay);
         }
 #else
-    } else if (chengchong_opus_play_busy()) {
+    } else if (chechong_opus_play_busy()) {
         dialog_state = DIALOG_PLAYBACK;
     } else {
         dialog_ready();
@@ -1938,7 +1938,7 @@ static void modem_tick(void *priv)
                 cc_voice_release();
                 dialog_ready();
             }
-        } else if (dialog_state == DIALOG_PLAYBACK && !chengchong_opus_play_busy()) {
+        } else if (dialog_state == DIALOG_PLAYBACK && !chechong_opus_play_busy()) {
             dialog_ready();
 #endif
         }

@@ -1,11 +1,11 @@
-#ifndef CHENGCHONG_JOY_CONFIG_H
-#define CHENGCHONG_JOY_CONFIG_H
+#ifndef CHECHONG_JOY_CONFIG_H
+#define CHECHONG_JOY_CONFIG_H
 
-/* Copy chengchong_joy_credentials.example.h to chengchong_joy_credentials.local.h
+/* Copy chechong_joy_credentials.example.h to chechong_joy_credentials.local.h
  * to enable device-side getToken in both Make and Code::Blocks builds. */
 #ifdef __has_include
-#if __has_include("chengchong_joy_credentials.local.h")
-#include "chengchong_joy_credentials.local.h"
+#if __has_include("chechong_joy_credentials.local.h")
+#include "chechong_joy_credentials.local.h"
 #define CC_JOY_DEVICE_AUTH 1
 #endif
 #endif

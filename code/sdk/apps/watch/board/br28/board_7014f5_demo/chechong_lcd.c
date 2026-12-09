@@ -1,11 +1,11 @@
 #include "app_config.h"
 
-#ifdef CONFIG_BOARD_CHENGCHONG
+#ifdef CONFIG_BOARD_CHECHONG
 #include "system/includes.h"
 #include "asm/gpio.h"
 #include "asm/spi.h"
 #include "asm/timer.h"
-#include "chengchong_lcd.h"
+#include "chechong_lcd.h"
 
 #if TCFG_CC_LCD_ENABLE
 
@@ -156,7 +156,7 @@ static void release_bus(void)
     }
 }
 
-void chengchong_lcd_stop(void)
+void chechong_lcd_stop(void)
 {
     release_bus();
     gpio_direction_output(TCFG_CC_LCD_BACKLIGHT, 0);
@@ -203,7 +203,7 @@ static void lcd_tick(void *priv)
     gpio_set_output_value(TCFG_CC_LCD_CS, 1);
     if (err) {
         printf("[LCD] SPI error %d at row %u\n", err, next_row);
-        chengchong_lcd_stop();
+        chechong_lcd_stop();
         return;
     }
     if (next_row == HEIGHT) {
@@ -223,7 +223,7 @@ static void lcd_tick(void *priv)
     wait_ms = delay;
 }
 
-void chengchong_lcd_start(void)
+void chechong_lcd_start(void)
 {
     if (timer_id) {
         return;
@@ -245,7 +245,7 @@ void chengchong_lcd_start(void)
     timer_id = sys_timer_add(NULL, lcd_tick, DRAW_PERIOD_MS);
     if (!timer_id) {
         puts("[LCD] timer allocation failed\n");
-        chengchong_lcd_stop();
+        chechong_lcd_stop();
         return;
     }
     printf("[LCD] JD9853 240x296 SPI1 4MHz MADCTL=0x%02x pixel-map=direct-rgb565\n",
@@ -253,15 +253,15 @@ void chengchong_lcd_start(void)
 }
 #else
 /* Keep the existing application calls valid without touching LCD reset/PG3. */
-void chengchong_lcd_start(void)
+void chechong_lcd_start(void)
 {
     gpio_direction_output(TCFG_CC_LCD_BACKLIGHT, 0);
     puts("[LCD] disabled for GPS UART2 test; PG3 released\n");
 }
 
-void chengchong_lcd_stop(void)
+void chechong_lcd_stop(void)
 {
     gpio_direction_output(TCFG_CC_LCD_BACKLIGHT, 0);
 }
 #endif // TCFG_CC_LCD_ENABLE
-#endif // CONFIG_BOARD_CHENGCHONG
+#endif // CONFIG_BOARD_CHECHONG

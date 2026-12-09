@@ -1,6 +1,6 @@
 #include "app_config.h"
 
-#ifdef CONFIG_BOARD_CHENGCHONG
+#ifdef CONFIG_BOARD_CHECHONG
 #include "system/includes.h"
 #include "asm/timer.h"
 #include "app_main.h"
@@ -8,12 +8,12 @@
 #include "audio_dec/audio_dec.h"
 #include "audio_dec/audio_dec_bt.h"
 #include "tone_player.h"
-#include "chengchong_joy_config.h"
-#include "chengchong_mic_capture.h"
+#include "chechong_joy_config.h"
+#include "chechong_mic_capture.h"
 #if CC_JOY_DUPLEX
-#include "chengchong_voice_input.h"
+#include "chechong_voice_input.h"
 #endif
-#include "chengchong_opus_play.h"
+#include "chechong_opus_play.h"
 
 /* BR28 SDK profile 1 expects an 80-byte SILK packet and outputs 16 kHz PCM. */
 struct __OPUSLIB_DEC_OPS {
@@ -30,7 +30,7 @@ enum {
     MAX_REPLY_PACKETS = 1500 /* 30 seconds at 20 ms */
 };
 static const u8 phrase[][CLOUD_PACKET_BYTES] = {
-#include "chengchong_joyinside_reply.inc"
+#include "chechong_joyinside_reply.inc"
 };
 #define PACKET_COUNT (sizeof(phrase) / sizeof(phrase[0]))
 
@@ -272,7 +272,7 @@ static int other_audio_busy(int cloud_reply)
         return 0;
     }
 #endif
-    return chengchong_mic_capture_busy();
+    return chechong_mic_capture_busy();
 }
 
 static int start_playback(enum play_mode mode)
@@ -409,7 +409,7 @@ int cc_reply_play(void)
     return 0;
 }
 
-int chengchong_opus_play_start(void)
+int chechong_opus_play_start(void)
 {
     if (receiving.count || playing || stream_failed || other_audio_busy(0)) {
         return -1;
@@ -417,12 +417,12 @@ int chengchong_opus_play_start(void)
     return start_playback(PLAY_SAMPLE);
 }
 
-int chengchong_opus_play_busy(void)
+int chechong_opus_play_busy(void)
 {
     return playing || receiving.count;
 }
 
-void chengchong_opus_play_stop(void)
+void chechong_opus_play_stop(void)
 {
     cc_reply_abort();
     finish("stopped");

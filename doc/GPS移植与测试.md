@@ -22,7 +22,7 @@
 
 ## 接收与解析
 
-实现文件：`code/sdk/apps/watch/board/br28/board_7014f5_demo/chengchong_gps_uart.c`。
+实现文件：`code/sdk/apps/watch/board/br28/board_7014f5_demo/chechong_gps_uart.c`。
 
 2048 字节 DMA 缓冲区，独立任务接收，按 `$` 和换行组帧。保留原始 NMEA 输出，校验 RMC/GGA 的 XOR 校验和并保留空字段，支持 GP/GN/BD/GB 前缀。任务主动让出 CPU，避免打印堵在中断/定时器中；串口忙时不会抢占其他使用者。
 
@@ -44,7 +44,7 @@
 
 Makefile 和 `AC701N.cbp` 均已加入独立 GPS 源文件，不依赖源项目的 JD4G/旧版 GPS 驱动。目标项目蓝牙任务保持原配置开启，没有复制源项目仅在蓝牙和音乐同时关闭时才需要的开机任务修复。
 
-将 `TCFG_GPS_UART_TEST_ENABLE` 改为 `0` 后，GPS 不自动启动，离线语音和 LCD 自动恢复。恢复前先断开 GPS TXD0 与 PG3 的连接。原始接收入口 `chengchong_gps_uart_init(int uart_num, u16 rx_pin)` 保留；手动调用前需自行确保 UART 和 GPIO 空闲。
+将 `TCFG_GPS_UART_TEST_ENABLE` 改为 `0` 后，GPS 不自动启动，离线语音和 LCD 自动恢复。恢复前先断开 GPS TXD0 与 PG3 的连接。原始接收入口 `chechong_gps_uart_init(int uart_num, u16 rx_pin)` 保留；手动调用前需自行确保 UART 和 GPIO 空闲。
 
 ## 验证范围
 

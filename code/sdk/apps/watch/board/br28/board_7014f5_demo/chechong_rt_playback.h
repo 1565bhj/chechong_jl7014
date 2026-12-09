@@ -1,5 +1,5 @@
-#ifndef CHENGCHONG_RT_PLAYBACK_H
-#define CHENGCHONG_RT_PLAYBACK_H
+#ifndef CHECHONG_RT_PLAYBACK_H
+#define CHECHONG_RT_PLAYBACK_H
 
 #include "generic/typedef.h"
 

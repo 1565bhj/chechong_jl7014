@@ -27,7 +27,7 @@
 #include "authentication.h"
 
 /* The SDK newlib needs this hook when cJSON parses numeric fields (strtod). */
-#if TCFG_IFLYTEK_ENABLE || defined(CONFIG_BOARD_CHENGCHONG)
+#if TCFG_IFLYTEK_ENABLE || defined(CONFIG_BOARD_CHECHONG)
 void *_calloc_r(struct _reent *r, size_t a, size_t b)
 {
     return calloc(a, b);

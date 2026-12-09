@@ -1,6 +1,6 @@
 #include "app_config.h"
 
-#ifdef CONFIG_BOARD_CHENGCHONG
+#ifdef CONFIG_BOARD_CHECHONG
 #include "system/includes.h"
 #include "asm/timer.h"
 #include "app_main.h"
@@ -8,14 +8,14 @@
 #include "audio_dec/audio_dec_bt.h"
 #include "aec_user.h"
 #include "tone_player.h"
-#include "chengchong_mic_capture.h"
-#include "chengchong_voice_input.h"
-#include "chengchong_opus_encode.h"
-#include "chengchong_opus_play.h"
-#include "chengchong_residual_echo.h"
-#include "chengchong_rt_clock.h"
-#include "chengchong_rt_cpu_clock.h"
-#include "chengchong_rt_playback.h"
+#include "chechong_mic_capture.h"
+#include "chechong_voice_input.h"
+#include "chechong_opus_encode.h"
+#include "chechong_opus_play.h"
+#include "chechong_residual_echo.h"
+#include "chechong_rt_clock.h"
+#include "chechong_rt_cpu_clock.h"
+#include "chechong_rt_playback.h"
 
 #define MIC_RATE           16000u
 #define TONE_LEAD_MS         400u
@@ -44,7 +44,7 @@ static const char *const case_names[] = { "play_only", "double_talk", "near_only
 // The first two recordings after the self-test are for near and far speech.
 static enum test_case scenario = NEAR_ONLY;
 
-#define RT_BLOCK       CHENGCHONG_AEC_FRAME_SAMPLES
+#define RT_BLOCK       CHECHONG_AEC_FRAME_SAMPLES
 #define RT_BLOCKS      (MIC_FRAMES / RT_BLOCK)
 #define RT_FIFO_BLOCKS 4u
 #define LIVE_FIFO_BLOCKS 16u
@@ -208,7 +208,7 @@ static struct {
         unsigned changed, converged_blocks;
     } window;
 } test;
-_Static_assert(CHENGCHONG_AEC_FRAME_SAMPLES % TEST_DELAY == 0, "echo delay ring");
+_Static_assert(CHECHONG_AEC_FRAME_SAMPLES % TEST_DELAY == 0, "echo delay ring");
 
 // The playback probe is armed after the first ADC block and disarmed before
 // the next session. Its event times use that first block as time zero.
@@ -399,7 +399,7 @@ static int process_block(const struct adc_block *input, unsigned start, struct p
     }
     rt.active_ref_blocks += ref_power >= gate_power;
     u32 begin = cc_rt_clock_us();
-    int err = chengchong_aec_process(near_input, far_input, linear_output);
+    int err = chechong_aec_process(near_input, far_input, linear_output);
     times->linear_us = cc_rt_elapsed_us(begin, cc_rt_clock_us());
     if (err) {
         return -1;
@@ -514,7 +514,7 @@ static void stop_processing(void)
     collecting = 0;
     spin_unlock(&rt_lock);
     if (adc_open) {
-        chengchong_adc_pair_close(&output);
+        chechong_adc_pair_close(&output);
         adc_open = 0;
     }
     spin_lock(&rt_lock);
@@ -526,7 +526,7 @@ static void stop_processing(void)
         os_sem_pend(&worker_idle, 0);
     }
     if (aec_acquired) {
-        chengchong_aec_close();
+        chechong_aec_close();
         aec_acquired = 0;
     }
     free(fifo);
@@ -622,7 +622,7 @@ static const char *open_capture_input(void)
         return "no_ram";
     }
     cc_residual_init(residual_state);
-    if (chengchong_aec_open()) {
+    if (chechong_aec_open()) {
         return "aec_open";
     }
     aec_acquired = 1;
@@ -633,7 +633,7 @@ static const char *open_capture_input(void)
         return "worker_create";
     }
     output.handler = mic_input;
-    if (chengchong_adc_pair_open(&output, MIC_RATE, MIC_GAIN, REF_GAIN)) {
+    if (chechong_adc_pair_open(&output, MIC_RATE, MIC_GAIN, REF_GAIN)) {
         return "adc_open";
     }
     adc_open = 1;
@@ -673,7 +673,7 @@ void cc_duplex_mic_stop(void)
 static int start_duplex_mic(int buffer_before_connect)
 {
     if (phase != IDLE || voice.state != VOICE_IDLE || shutting_down || app_var.goto_poweroff_flag ||
-        bt_audio_is_running() || tone_get_status() || chengchong_opus_play_busy()) {
+        bt_audio_is_running() || tone_get_status() || chechong_opus_play_busy()) {
         return -1;
     }
     phase = DUPLEX;
@@ -798,11 +798,11 @@ static void release_capture(void)
         stop_recording();
     } else if (phase == ENCODING_OPUS) {
         cc_opus_encode_stop();
-        clock_remove_set(CHENGCHONG_RT_CLK);
+        clock_remove_set(CHECHONG_RT_CLK);
     } else if (phase == COMPARING_AGC && voice.state == VOICE_RECORDING) {
-        clock_remove_set(CHENGCHONG_RT_CLK);
+        clock_remove_set(CHECHONG_RT_CLK);
     } else if (phase == SELF_TEST && aec_acquired) {
-        chengchong_aec_close();
+        chechong_aec_close();
         aec_acquired = 0;
     }
     free(slow_blocks);
@@ -848,7 +848,7 @@ static void report_tick(void)
     phase = COMPARING_AGC;
     if (voice.state == VOICE_RECORDING) {
         // The ADC and worker are idle. Service stored PCM on a shorter timer.
-        clock_add_set(CHENGCHONG_RT_CLK);
+        clock_add_set(CHECHONG_RT_CLK);
         sys_timer_modify(timer_id, VOICE_POST_TICK_MS);
     }
     printf("[AGC] BEGIN id=%u stage=post_capture frame=%u max_db=12 ref=pg8 peak_target_dbfs=%d ndt_speech_thr_dbfs=%d\n",
@@ -889,7 +889,7 @@ static void agc_tick(void)
     if (voice.state == VOICE_RECORDING || !opus_capture_done) {
         phase = ENCODING_OPUS;
         if (voice.state != VOICE_RECORDING) {
-            clock_add_set(CHENGCHONG_RT_CLK);
+            clock_add_set(CHECHONG_RT_CLK);
         }
         if (cc_opus_encode_start(capture_id, MIC_FRAMES, read_agc_samples,
                                  voice.state == VOICE_RECORDING ? store_question : NULL)) {
@@ -937,7 +937,7 @@ static void abort_capture(const char *reason)
 // are mutable. Use a separate output buffer just like the microphone path.
 static void selftest_input(int echo)
 {
-    for (unsigned i = 0; i < CHENGCHONG_AEC_FRAME_SAMPLES; i++) {
+    for (unsigned i = 0; i < CHECHONG_AEC_FRAME_SAMPLES; i++) {
         test.random = test.random * 1664525u + 1013904223u;
         int noise = (int)(test.random >> 18) - 8192;
         int ref = echo ? noise : 0;
@@ -960,15 +960,15 @@ static int erle_db10(float db)
 
 static void selftest_tick(void)
 {
-    const unsigned window_samples = WINDOW_BLOCKS * CHENGCHONG_AEC_FRAME_SAMPLES;
+    const unsigned window_samples = WINDOW_BLOCKS * CHECHONG_AEC_FRAME_SAMPLES;
     int echo = test.blocks < ECHO_WINDOWS * WINDOW_BLOCKS;
-    struct chengchong_aec_status status;
+    struct chechong_aec_status status;
     selftest_input(echo);
-    if (chengchong_aec_process_with_status(near_input, far_input, linear_output, &status)) {
+    if (chechong_aec_process_with_status(near_input, far_input, linear_output, &status)) {
         abort_capture("aec_process");
         return;
     }
-    for (unsigned i = 0; i < CHENGCHONG_AEC_FRAME_SAMPLES; i++) {
+    for (unsigned i = 0; i < CHECHONG_AEC_FRAME_SAMPLES; i++) {
         int out = linear_output[i];
         int error = out - test_mic[i];  // |synthetic mic| <= 4096
         test.window.out_power += out * out;
@@ -1001,7 +1001,7 @@ static void selftest_tick(void)
         printf("[AEC-TEST] END echo=%s near=%s blocks=%u\n", test.echo_result, near_result, test.blocks);
         selftest_done = 1;
         release_capture();
-        if (chengchong_opus_play_start()) {
+        if (chechong_opus_play_start()) {
             puts("[OPUS-PLAY] ABORT reason=start\n");
         }
         return;
@@ -1051,7 +1051,7 @@ static void test_tone_done(void *priv, int interrupted)
 static void capture_tick(void *priv)
 {
     if (app_var.goto_poweroff_flag) {
-        chengchong_mic_capture_shutdown();
+        chechong_mic_capture_shutdown();
         return;
     }
     if (phase == SELF_TEST) {
@@ -1172,7 +1172,7 @@ static void capture_tick(void *priv)
     }
 }
 
-int chengchong_mic_capture_busy(void)
+int chechong_mic_capture_busy(void)
 {
     return phase != IDLE;
 }
@@ -1182,7 +1182,7 @@ static void capture_request(int for_dialogue)
     if (shutting_down || app_var.goto_poweroff_flag) {
         return;
     }
-    if (chengchong_opus_play_busy()) {
+    if (chechong_opus_play_busy()) {
         puts("[OPUS-PLAY] busy\n");
         return;
     }
@@ -1199,7 +1199,7 @@ static void capture_request(int for_dialogue)
             puts("[AEC-TEST] ABORT reason=audio_busy blocks=0\n");
             return;
         }
-        int err = chengchong_aec_open();
+        int err = chechong_aec_open();
         if (err) {
             printf("[AEC-TEST] ABORT reason=aec_open result=%d blocks=0\n", err);
             return;
@@ -1214,7 +1214,7 @@ static void capture_request(int for_dialogue)
             return;
         }
         printf("[AEC-TEST] BEGIN rate=%u block=%u delay_samples=%u gain=1/2 window_blocks=%u\n",
-               MIC_RATE, (unsigned)CHENGCHONG_AEC_FRAME_SAMPLES, (unsigned)TEST_DELAY, (unsigned)WINDOW_BLOCKS);
+               MIC_RATE, (unsigned)CHECHONG_AEC_FRAME_SAMPLES, (unsigned)TEST_DELAY, (unsigned)WINDOW_BLOCKS);
         return;
     }
     capture_id++;
@@ -1248,7 +1248,7 @@ static void capture_request(int for_dialogue)
            for_dialogue ? "question" : case_names[scenario], MIC_PREPARE_MS);
 }
 
-void chengchong_mic_capture_request(void)
+void chechong_mic_capture_request(void)
 {
     if (voice.state == VOICE_IDLE) {
         capture_request(0);
@@ -1304,10 +1304,10 @@ void cc_voice_release(void)
     }
 }
 
-void chengchong_mic_capture_shutdown(void)
+void chechong_mic_capture_shutdown(void)
 {
     shutting_down = 1;
-    chengchong_opus_play_stop();
+    chechong_opus_play_stop();
     if (phase == DUPLEX) {
         cc_duplex_mic_stop();
     } else if (phase != IDLE) {

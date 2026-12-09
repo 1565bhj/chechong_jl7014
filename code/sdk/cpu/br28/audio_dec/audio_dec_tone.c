@@ -12,9 +12,9 @@
 #include "clock_cfg.h"
 #include "audio_dec.h"
 
-#ifdef CONFIG_BOARD_CHENGCHONG
+#ifdef CONFIG_BOARD_CHECHONG
 #include "audio_way.h"
-#include "board_7014f5_demo/chengchong_rt_playback.h"
+#include "board_7014f5_demo/chechong_rt_playback.h"
 #endif
 
 #define AUDIO_DEC_TONE_AT_CODE_EVENT_CB		AT(.audio_dec_tone_event_callback)
@@ -347,7 +347,7 @@ static void tone_dec_end_ctrl(struct tone_dec_handle *dec)
     os_mutex_post(&dec->mutex);
 }
 
-#ifdef CONFIG_BOARD_CHENGCHONG
+#ifdef CONFIG_BOARD_CHECHONG
 static struct cc_rt_playback_stats cc_playback;
 static volatile u8 cc_playback_enabled;
 static const void *cc_digit_file;
@@ -470,7 +470,7 @@ static int tone_dec_file_app_evt_cb(void *priv, enum audio_dec_app_event event, 
         break;
     case AUDIO_DEC_APP_EVENT_DEC_OUTPUT:
         // param[0]:*data. param[1]:data_len
-#ifdef CONFIG_BOARD_CHENGCHONG
+#ifdef CONFIG_BOARD_CHECHONG
         if (cc_playback_enabled && param[1] > 0) {
             cc_playback_probe(file_dec);
         }
@@ -479,7 +479,7 @@ static int tone_dec_file_app_evt_cb(void *priv, enum audio_dec_app_event event, 
     case AUDIO_DEC_APP_EVENT_DEC_POST:
         break;
     case AUDIO_DEC_APP_EVENT_START_INIT_OK:
-#ifdef CONFIG_BOARD_CHENGCHONG
+#ifdef CONFIG_BOARD_CHECHONG
         if (cc_playback_enabled) {
             cc_playback_file_start(file_dec);
         }
@@ -504,7 +504,7 @@ static int tone_dec_file_app_evt_cb(void *priv, enum audio_dec_app_event event, 
 #endif /* #if TONE_DEC_REPEAT_EN */
         break;
     case AUDIO_DEC_APP_EVENT_DEC_CLOSE:
-#ifdef CONFIG_BOARD_CHENGCHONG
+#ifdef CONFIG_BOARD_CHECHONG
         if (cc_playback_enabled) {
             cc_playback_file_close(file_dec);
         }

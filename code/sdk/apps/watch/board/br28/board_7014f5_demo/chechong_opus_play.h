@@ -1,10 +1,10 @@
-#ifndef CHENGCHONG_OPUS_PLAY_H
-#define CHENGCHONG_OPUS_PLAY_H
+#ifndef CHECHONG_OPUS_PLAY_H
+#define CHECHONG_OPUS_PLAY_H
 
 /* Call from the same application task as the wake-word and S4 timers. */
-int chengchong_opus_play_start(void);
-void chengchong_opus_play_stop(void);
-int chengchong_opus_play_busy(void);
+int chechong_opus_play_start(void);
+void chechong_opus_play_stop(void);
+int chechong_opus_play_busy(void);
 
 /* On the same app task, append one 20 ms CBR packet per complete WS message.
  * Live microphone rounds start playing after prebuffering. play() seals the

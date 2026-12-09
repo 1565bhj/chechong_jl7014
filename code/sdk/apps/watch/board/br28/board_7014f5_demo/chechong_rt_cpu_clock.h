@@ -1,5 +1,5 @@
-#ifndef CHENGCHONG_RT_CPU_CLOCK_H
-#define CHENGCHONG_RT_CPU_CLOCK_H
+#ifndef CHECHONG_RT_CPU_CLOCK_H
+#define CHECHONG_RT_CPU_CLOCK_H
 
 #include "asm/clock.h"
 #include "clock_cfg.h"
@@ -19,10 +19,10 @@ static inline int cc_rt_cpu_clock_start(u32 *before_hz, u32 *during_hz)
     }
 
     *before_hz = clk_get("sys");
-    clock_add_set(CHENGCHONG_RT_CLK);
+    clock_add_set(CHECHONG_RT_CLK);
     *during_hz = clk_get("sys");
     if (*during_hz < 128000000u) {
-        clock_remove_set(CHENGCHONG_RT_CLK);
+        clock_remove_set(CHECHONG_RT_CLK);
         *during_hz = clk_get("sys");
         return -1;
     }
@@ -37,7 +37,7 @@ static inline u32 cc_rt_cpu_clock_stop(void)
         return clk_get("sys");
     }
 
-    clock_remove_set(CHENGCHONG_RT_CLK);
+    clock_remove_set(CHECHONG_RT_CLK);
     cc_rt_cpu_clock_active = 0;
     return clk_get("sys");
 }

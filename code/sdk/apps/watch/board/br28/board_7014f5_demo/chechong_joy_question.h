@@ -1,5 +1,5 @@
-#ifndef CHENGCHONG_JOY_QUESTION_H
-#define CHENGCHONG_JOY_QUESTION_H
+#ifndef CHECHONG_JOY_QUESTION_H
+#define CHECHONG_JOY_QUESTION_H
 
 /* Fixed spoken question: 3 + 5 = ?  Raw, mono, 16 kHz Opus at 32 kbit/s CBR.
  * Encoded from the Opus-三加五 test WAV with tools/joyinside_opus.py.

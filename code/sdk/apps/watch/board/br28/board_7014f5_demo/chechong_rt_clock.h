@@ -1,5 +1,5 @@
-#ifndef CHENGCHONG_RT_CLOCK_H
-#define CHENGCHONG_RT_CLOCK_H
+#ifndef CHECHONG_RT_CLOCK_H
+#define CHECHONG_RT_CLOCK_H
 
 #include "asm/br28.h"
 #include "asm/timer.h"

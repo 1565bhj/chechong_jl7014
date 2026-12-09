@@ -1,10 +1,10 @@
 #include "app_config.h"
-#ifdef CONFIG_BOARD_CHENGCHONG
+#ifdef CONFIG_BOARD_CHECHONG
 #include "system/includes.h"
 #include "system/user_cfg.h"
 #include "mbedtls/md.h"
 #include "cJSON.h"
-#include "chengchong_joy_auth.h"
+#include "chechong_joy_auth.h"
 
 enum { AUTH_STATUS, AUTH_HEADERS, AUTH_FIXED_BODY, AUTH_CLOSE_BODY, AUTH_CHUNK_SIZE, AUTH_CHUNK_DATA,
        AUTH_CHUNK_CR, AUTH_CHUNK_LF, AUTH_TRAILERS, AUTH_COMPLETE };

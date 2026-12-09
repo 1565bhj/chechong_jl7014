@@ -9,8 +9,8 @@
 
 #include "audio_dec.h"
 #include "audio_way.h"
-#ifdef CONFIG_BOARD_CHENGCHONG
-#include "board_7014f5_demo/chengchong_rt_playback.h"
+#ifdef CONFIG_BOARD_CHECHONG
+#include "board_7014f5_demo/chechong_rt_playback.h"
 #endif
 
 #include "application/audio_output_dac.h"
@@ -428,7 +428,7 @@ void audio_fade_in_fade_out(u8 left_gain, u8 right_gain, u8 fade)
     audio_way_set_analog_gain(AUDIO_OUT_WAY_TYPE, SOUND_CHMAP_FL | SOUND_CHMAP_FR, analog_vol);
     audio_way_set_digital_gain(AUDIO_OUT_WAY_TYPE, SOUND_CHMAP_FL, __this->digital_volume);
     audio_way_set_digital_gain(AUDIO_OUT_WAY_TYPE, SOUND_CHMAP_FR, __this->digital_volume_r);
-#ifdef CONFIG_BOARD_CHENGCHONG
+#ifdef CONFIG_BOARD_CHECHONG
     // Measure digit transitions at 115200 baud without this UART write.
     if (cc_rt_playback_is_active()) {
         return;

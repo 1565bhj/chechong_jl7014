@@ -1,8 +1,8 @@
 #Requires -Version 5.1
 # Build from the linked ELF and the preprocessed isd_config.ini (Windows Make / Code::Blocks).
 # After packaging, wait for the JL download device (the "** UBOOT1.00 USB Device" disk) and
-# program it automatically. CHENGCHONG_AUTO_FLASH=0 restores package-only behaviour;
-# CHENGCHONG_FLASH_WAIT=<seconds> bounds the wait, 0 waits until cancelled.
+# program it automatically. CHECHONG_AUTO_FLASH=0 restores package-only behaviour;
+# CHECHONG_FLASH_WAIT=<seconds> bounds the wait, 0 waits until cancelled.
 [CmdletBinding()]
 param()
 
@@ -51,7 +51,7 @@ function Invoke-JlFlash {
 $ErrorActionPreference = 'Stop'
 $toolsDir = (Resolve-Path "$PSScriptRoot\..\..").Path
 $outputRoot = [IO.Directory]::CreateDirectory("$toolsDir\..\..\..\objs").FullName
-$name = 'chengchong-{0:yyyyMMdd-HHmmss}-{1}' -f (Get-Date), [guid]::NewGuid().ToString('N').Substring(0, 8)
+$name = 'chechong-{0:yyyyMMdd-HHmmss}-{1}' -f (Get-Date), [guid]::NewGuid().ToString('N').Substring(0, 8)
 $staging = [IO.Directory]::CreateDirectory((Join-Path $outputRoot "$name.partial")).FullName
 $output = Join-Path $outputRoot $name
 $elf = Join-Path $toolsDir 'sdk.elf'
@@ -120,22 +120,22 @@ try {
 }
 
 [IO.Directory]::Move($staging, $output)
-Write-Host "Chengchong firmware: $output\jl_isd.fw"
+Write-Host "Chechong firmware: $output\jl_isd.fw"
 Write-Host "Manual USB programming: $output\flash.cmd"
 
-if ($env:CHENGCHONG_AUTO_FLASH -eq '0') {
-    Write-Host 'Auto USB programming skipped (CHENGCHONG_AUTO_FLASH=0).'
+if ($env:CHECHONG_AUTO_FLASH -eq '0') {
+    Write-Host 'Auto USB programming skipped (CHECHONG_AUTO_FLASH=0).'
     exit 0
 }
 
-# CHENGCHONG_FLASH_WAIT: seconds to wait for a device, 0 = until Ctrl+C, default 30.
+# CHECHONG_FLASH_WAIT: seconds to wait for a device, 0 = until Ctrl+C, default 30.
 $waitSeconds = 30
-if ($env:CHENGCHONG_FLASH_WAIT) {
+if ($env:CHECHONG_FLASH_WAIT) {
     $parsed = 0
-    if ([int]::TryParse($env:CHENGCHONG_FLASH_WAIT, [ref]$parsed) -and $parsed -ge 0) {
+    if ([int]::TryParse($env:CHECHONG_FLASH_WAIT, [ref]$parsed) -and $parsed -ge 0) {
         $waitSeconds = $parsed
     } else {
-        Write-Host "Ignoring CHENGCHONG_FLASH_WAIT='$($env:CHENGCHONG_FLASH_WAIT)' (whole seconds, 0 = wait until cancelled)."
+        Write-Host "Ignoring CHECHONG_FLASH_WAIT='$($env:CHECHONG_FLASH_WAIT)' (whole seconds, 0 = wait until cancelled)."
     }
 }
 

@@ -1,10 +1,10 @@
 #include "app_config.h"
 
-#if defined(CONFIG_BOARD_CHENGCHONG) && TCFG_ASR_UART_ENABLE
+#if defined(CONFIG_BOARD_CHECHONG) && TCFG_ASR_UART_ENABLE
 #include "system/includes.h"
-#include "chengchong_joy_config.h"
-#include "chengchong_dialog.h"
-#include "chengchong_mic_capture.h"
+#include "chechong_joy_config.h"
+#include "chechong_dialog.h"
+#include "chechong_mic_capture.h"
 #include "../uart_v1.h"
 
 static u8 asr_rx_dma[256] __attribute__((aligned(4)));
@@ -29,11 +29,11 @@ static void asr_wake_word_match(const u8 *bytes, u32 count)
             puts("[ASR] wake word detected: \xE4\xBD\xA0\xE5\xA5\xBD\xE8\x8A\xAF\xE5\xAE\x9D\n");
             asr_wake_match_len = 0;
 #if CC_JOY_LIVE_MIC
-            chengchong_dialog_wake();
+            chechong_dialog_wake();
 #elif CC_JOY_DEVICE_AUTH
             puts("[ASR] fixed question mode: wake logged only\n");
 #else
-            chengchong_mic_capture_request();
+            chechong_mic_capture_request();
 #endif
         }
     }
@@ -83,7 +83,7 @@ static void asr_uart_read(void *priv)
     printf("[ASR] RX %d: %s\n", count, line);
 }
 
-static int chengchong_asr_uart_init(void)
+static int chechong_asr_uart_init(void)
 {
     const struct uart_config config = {
         .baud_rate = TCFG_ASR_UART_BAUDRATE,
@@ -121,5 +121,5 @@ static int chengchong_asr_uart_init(void)
     return 0;
 }
 
-late_initcall(chengchong_asr_uart_init);
+late_initcall(chechong_asr_uart_init);
 #endif

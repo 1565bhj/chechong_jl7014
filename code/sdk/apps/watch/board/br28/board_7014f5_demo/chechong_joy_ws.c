@@ -1,15 +1,15 @@
 #include "app_config.h"
-#ifdef CONFIG_BOARD_CHENGCHONG
+#ifdef CONFIG_BOARD_CHECHONG
 #include "system/includes.h"
 #include "system/user_cfg.h"
 #include "mbedtls/base64.h"
 #include "mbedtls/sha1.h"
 #include "cJSON.h"
-#include "chengchong_joy_config.h"
-#include "chengchong_joy_ws.h"
-#include "chengchong_joy_question.h"
-#include "chengchong_opus_play.h"
-#include "chengchong_voice_input.h"
+#include "chechong_joy_config.h"
+#include "chechong_joy_ws.h"
+#include "chechong_joy_question.h"
+#include "chechong_opus_play.h"
+#include "chechong_voice_input.h"
 
 enum { WAIT_HTTP, WAIT_DEFAULT, WAIT_UPDATE, UPLOAD, WAIT_REPLY, COMPLETE };
 enum { FIXED_QUESTION, RECORDED_MIC, DUPLEX_MIC };

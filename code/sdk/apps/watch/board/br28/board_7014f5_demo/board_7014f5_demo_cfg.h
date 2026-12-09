@@ -5,7 +5,7 @@
 
 #ifdef CONFIG_BOARD_7014F5_DEMO
 
-#ifdef CONFIG_BOARD_CHENGCHONG
+#ifdef CONFIG_BOARD_CHECHONG
 #define TCFG_FUNC_TINY_ENABLE                1
 #else
 #define TCFG_FUNC_TINY_ENABLE				0 // 功能精简。关闭UI、本地播放、蓝牙发射、宜动健康APP等相关功能
@@ -74,7 +74,7 @@
 #define TCFG_HW_SPI1_PORT_CLK   IO_PORTA_07
 #define TCFG_HW_SPI1_PORT_DO    IO_PORTA_08
 #define TCFG_HW_SPI1_PORT_DI    NO_CONFIG_PORT
-#ifdef CONFIG_BOARD_CHENGCHONG
+#ifdef CONFIG_BOARD_CHECHONG
 #define TCFG_HW_SPI1_BAUD       4000000L
 #define TCFG_HW_SPI1_MODE       SPI_MODE_UNIDIR_1BIT
 #define TCFG_CC_LCD_CS          IO_PORTG_04
@@ -492,7 +492,7 @@ DAC硬件上的连接方式,可选的配置：
 #define TCFG_CALL_USE_DIGITAL_VOLUME		0
 
 /*MIC模式配置:单端隔直电容模式/差分隔直电容模式/单端省电容模式*/
-#ifdef CONFIG_BOARD_CHENGCHONG
+#ifdef CONFIG_BOARD_CHECHONG
 // M+/M- are AC coupled to PA1/PA2; PA0 supplies the external bias resistor.
 #define TCFG_AUDIO_MIC_MODE                 AUDIO_MIC_CAP_DIFF_MODE
 #else
@@ -1616,7 +1616,7 @@ DAC硬件上的连接方式,可选的配置：
 #endif//TCFG_AEC_ENABLE
 #endif
 
-#ifdef CONFIG_BOARD_CHENGCHONG
+#ifdef CONFIG_BOARD_CHECHONG
 #define TCFG_POWER_HOLD_PORT                IO_PORTC_00
 #define TCFG_POWER_KEY_PORT                 IO_PORTB_01  // V1.1 U1 pin 10, net still labelled PB1/ADKEY
 #define TCFG_POWER_KEY_DEBOUNCE_MS          40

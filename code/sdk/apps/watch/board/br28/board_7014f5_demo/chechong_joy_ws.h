@@ -1,5 +1,5 @@
-#ifndef CHENGCHONG_JOY_WS_H
-#define CHENGCHONG_JOY_WS_H
+#ifndef CHECHONG_JOY_WS_H
+#define CHECHONG_JOY_WS_H
 
 /* The ML307Y transport copies outgoing bytes before returning (0 on success).
  * Call from one task, on a verified TLS connection to ws.joyinside.com.

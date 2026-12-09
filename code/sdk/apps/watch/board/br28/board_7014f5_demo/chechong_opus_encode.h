@@ -1,5 +1,5 @@
-#ifndef CHENGCHONG_OPUS_ENCODE_H
-#define CHENGCHONG_OPUS_ENCODE_H
+#ifndef CHECHONG_OPUS_ENCODE_H
+#define CHECHONG_OPUS_ENCODE_H
 
 #include "system/includes.h"
 

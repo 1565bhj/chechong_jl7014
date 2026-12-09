@@ -13,7 +13,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mic", type=Path, help="标定独播轮的原始 MIC0 WAV")
     parser.add_argument("pg8", type=Path, help="同轮的原始 PG8 WAV")
-    parser.add_argument("header", type=Path, help="生成的 chengchong_residual_calibration.h 路径")
+    parser.add_argument("header", type=Path, help="生成的 chechong_residual_calibration.h 路径")
     args = parser.parse_args()
 
     tables = calibrate(read_capture(args.mic), read_capture(args.pg8))
@@ -22,8 +22,8 @@ def main():
         f" * MIC0 WAV SHA-256: {hashlib.sha256(args.mic.read_bytes()).hexdigest()}",
         f" * PG8 WAV SHA-256:  {hashlib.sha256(args.pg8.read_bytes()).hexdigest()}",
         " */",
-        "#ifndef CHENGCHONG_RESIDUAL_CALIBRATION_H",
-        "#define CHENGCHONG_RESIDUAL_CALIBRATION_H",
+        "#ifndef CHECHONG_RESIDUAL_CALIBRATION_H",
+        "#define CHECHONG_RESIDUAL_CALIBRATION_H",
         "",
     ]
     for name, values in zip(("cc_echo_ratio", "cc_mic_floor", "cc_ref_floor"), tables):

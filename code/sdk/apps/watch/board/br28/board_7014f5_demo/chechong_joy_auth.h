@@ -1,5 +1,5 @@
-#ifndef CHENGCHONG_JOY_AUTH_H
-#define CHENGCHONG_JOY_AUTH_H
+#ifndef CHECHONG_JOY_AUTH_H
+#define CHECHONG_JOY_AUTH_H
 
 /* Call on a verified TLS connection to api.joyinside.com. queue_tx copies
  * the entire request synchronously, returning zero on success. */

@@ -1,5 +1,5 @@
-#ifndef CHENGCHONG_JOY_CLOCK_H
-#define CHENGCHONG_JOY_CLOCK_H
+#ifndef CHECHONG_JOY_CLOCK_H
+#define CHECHONG_JOY_CLOCK_H
 
 #include <string.h>
 

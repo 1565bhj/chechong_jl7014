@@ -1,6 +1,6 @@
 #include "app_config.h"
 
-#ifdef CONFIG_BOARD_CHENGCHONG
+#ifdef CONFIG_BOARD_CHECHONG
 #include "system/includes.h"
 #include "../uart_v1.h"
 
@@ -8,7 +8,7 @@
  * Supply and enable the module before starting reception.
  *
  * Explicit entry point (call from one application task after UART allocation):
- *     int chengchong_gps_uart_init(int uart_num, u16 rx_pin);
+ *     int chechong_gps_uart_init(int uart_num, u16 rx_pin);
  *
  * TCFG_GPS_ENABLE starts UART2 reception automatically, with ASR
  * disabled by the board config. Otherwise call this entry point explicitly
@@ -414,7 +414,7 @@ static void gps_uart_worker(void *priv)
 /* Returns 0 after RX and its worker start, or a negative error. Serialize
  * startup calls. Once started, reception continues until a driver error.
  */
-int chengchong_gps_uart_init(int uart_num, u16 rx_pin)
+int chechong_gps_uart_init(int uart_num, u16 rx_pin)
 {
     if (uart_num < 0 || uart_num >= HW_UART_NUM || rx_pin >= IO_MAX_NUM) {
         puts("[GPS] invalid UART number or RX pin\n");
@@ -480,7 +480,7 @@ static int gps_uart_test_init(void)
 {
     printf("[GPS] TEST starting: UART2 RX pin=%u, 9600 8N1; ASR disabled\n",
            (unsigned)TCFG_GPS_UART_RX_PORT);
-    return chengchong_gps_uart_init(UART_NUM_2, TCFG_GPS_UART_RX_PORT);
+    return chechong_gps_uart_init(UART_NUM_2, TCFG_GPS_UART_RX_PORT);
 }
 
 late_initcall(gps_uart_test_init);

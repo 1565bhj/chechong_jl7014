@@ -75,11 +75,11 @@ void audio_mic_close(struct adc_mic_ch *mic, struct audio_adc_output_hdl *output
 void audio_mic_set_gain(u8 gain);
 u8 get_audio_mic_ch_num(void);
 
-#ifdef CONFIG_BOARD_CHENGCHONG
+#ifdef CONFIG_BOARD_CHECHONG
 // IRQ data contains MIC0, PG8 pairs; len is the byte count for one channel.
 // A normal ADC client can take priority, signalled by handler(priv, NULL, 0).
-int chengchong_adc_pair_open(struct audio_adc_output_hdl *output, u16 sample_rate, u8 mic_gain, u8 ref_gain);
-void chengchong_adc_pair_close(struct audio_adc_output_hdl *output);
+int chechong_adc_pair_open(struct audio_adc_output_hdl *output, u16 sample_rate, u8 mic_gain, u8 ref_gain);
+void chechong_adc_pair_close(struct audio_adc_output_hdl *output);
 #endif
 
 int audio_linein_open(struct adc_linein_ch *linein, u16 sample_rate, int gain);
