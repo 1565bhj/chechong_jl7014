@@ -1621,6 +1621,19 @@ DAC硬件上的连接方式,可选的配置：
 #define TCFG_POWER_KEY_PORT                 IO_PORTB_02  // V1.1 U1 pin 10, net still labelled PB1/ADKEY
 #define TCFG_POWER_KEY_DEBOUNCE_MS          40
 #define TCFG_POWER_KEY_HOLD_MS              2000
+
+/*
+ * 开关机方式一键选择：只改下面这一个宏
+ *   1 = 按键开关机（默认，已实板验收）
+ *       上电后必须按住 S4 满 TCFG_POWER_KEY_HOLD_MS 才继续启动，不到时间就松手会直接软关机；
+ *       运行中按住 S4 满 TCFG_POWER_KEY_HOLD_MS 后再松手才软关机。
+ *   0 = 上电就开机（调试/常供电方案）
+ *       上电（含短按 S4 给电、插下载器/USB 供电）立即启动，不再做开机长按判定；
+ *       运行中长按 S4 满 TCFG_POWER_KEY_HOLD_MS 后松手仍然软关机，不会变成关不掉。
+ * 两种方式下关机都会在 board_set_soft_poweroff() 中释放 TCFG_POWER_HOLD_PORT，
+ * 由 R6 下拉 Q3 基极、R10 拉回 Q4 栅极，最终断开 VBAT。
+ */
+#define TCFG_POWER_KEY_ONOFF_ENABLE         1
 // GPS test owns UART2 / PG3 (the LCD reset pin). Set to 0 to restore ASR/LCD.
 // Disconnect WTK6900P TX before wiring GPS TXD0; do not join two TX outputs.
 // The GPS module must be powered/enabled externally; no GPS EN GPIO is driven.

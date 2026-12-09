@@ -1243,6 +1243,8 @@ void op_aos_get_auth_status(void)
 extern void cfg_file_parse(u8 idx);
 
 #ifdef CONFIG_BOARD_XIANCHONG
+#if TCFG_POWER_KEY_ONOFF_ENABLE
+/* 按键开机：阻塞等待 S4 按住满 TCFG_POWER_KEY_HOLD_MS，中途松手返回 false */
 static bool xianchong_s4_boot_held(void)
 {
     u8 last_pressed = !gpio_read(TCFG_POWER_KEY_PORT);
@@ -1272,6 +1274,7 @@ static bool xianchong_s4_boot_held(void)
         os_time_dly(1);
     }
 }
+#endif /* TCFG_POWER_KEY_ONOFF_ENABLE */
 #endif
 
 void board_init()
@@ -1282,11 +1285,17 @@ void board_init()
     if (is_wakeup_source(PWR_WK_REASON_EDGE_INDEX3)) {
         puts("[XC] wake on S4/PB2 falling edge\n");
     }
+#if TCFG_POWER_KEY_ONOFF_ENABLE
     while (!xianchong_s4_boot_held()) {
         puts("[XC] S4 idle or short press; entering soft off\n");
         power_set_soft_poweroff();
     }
     puts("[XC] S4 held 2 s; starting (V1.1 PB2)\n");
+#else
+    /* 上电就开机：不等长按，任何给电动作都直接往下启动。
+     * 运行中的长按关机仍由 app_main.c 的 xianchong_power_key_scan 处理。 */
+    puts("[XC] power-on boot mode; skip S4 hold check\n");
+#endif /* TCFG_POWER_KEY_ONOFF_ENABLE */
 #endif
     //adc_vbg_init();
     adc_init();
