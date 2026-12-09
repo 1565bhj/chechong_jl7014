@@ -7,6 +7,8 @@
 #include "asm/timer.h"
 #include "xianchong_lcd.h"
 
+#if TCFG_XC_LCD_ENABLE
+
 enum { WIDTH = 240, HEIGHT = 296, ROWS_PER_TICK = 4, DRAW_PERIOD_MS = 10 };
 /* Use the controller setting from the photographed V1.1 bring-up build. */
 enum { PANEL_MADCTL = 0x00 };
@@ -249,4 +251,17 @@ void xianchong_lcd_start(void)
     printf("[LCD] JD9853 240x296 SPI1 4MHz MADCTL=0x%02x pixel-map=direct-rgb565\n",
            (unsigned)PANEL_MADCTL);
 }
-#endif
+#else
+/* Keep the existing application calls valid without touching LCD reset/PG3. */
+void xianchong_lcd_start(void)
+{
+    gpio_direction_output(TCFG_XC_LCD_BACKLIGHT, 0);
+    puts("[LCD] disabled for GPS UART2 test; PG3 released\n");
+}
+
+void xianchong_lcd_stop(void)
+{
+    gpio_direction_output(TCFG_XC_LCD_BACKLIGHT, 0);
+}
+#endif // TCFG_XC_LCD_ENABLE
+#endif // CONFIG_BOARD_XIANCHONG

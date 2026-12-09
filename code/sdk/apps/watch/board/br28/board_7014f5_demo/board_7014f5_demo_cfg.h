@@ -1621,6 +1621,13 @@ DAC硬件上的连接方式,可选的配置：
 #define TCFG_POWER_KEY_PORT                 IO_PORTB_02  // V1.1 U1 pin 10, net still labelled PB1/ADKEY
 #define TCFG_POWER_KEY_DEBOUNCE_MS          40
 #define TCFG_POWER_KEY_HOLD_MS              2000
+// GPS test owns UART2 / PG3 (the LCD reset pin). Set to 0 to restore ASR/LCD.
+// Disconnect WTK6900P TX before wiring GPS TXD0; do not join two TX outputs.
+// The GPS module must be powered/enabled externally; no GPS EN GPIO is driven.
+#define TCFG_GPS_UART_TEST_ENABLE           1
+#define TCFG_GPS_UART_TEST_RX_PORT          IO_PORTG_03
+#define TCFG_ASR_UART_ENABLE                (!TCFG_GPS_UART_TEST_ENABLE)
+#define TCFG_XC_LCD_ENABLE                  (!TCFG_GPS_UART_TEST_ENABLE)
 #define TCFG_ASR_UART_RX_PORT               IO_PORTA_06
 #define TCFG_ASR_UART_BAUDRATE              9600
 #undef TCFG_UART0_TX_PORT

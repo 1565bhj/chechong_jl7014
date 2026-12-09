@@ -1,6 +1,6 @@
 #include "app_config.h"
 
-#ifdef CONFIG_BOARD_XIANCHONG
+#if defined(CONFIG_BOARD_XIANCHONG) && TCFG_ASR_UART_ENABLE
 #include "system/includes.h"
 #include "xianchong_joy_config.h"
 #include "xianchong_dialog.h"

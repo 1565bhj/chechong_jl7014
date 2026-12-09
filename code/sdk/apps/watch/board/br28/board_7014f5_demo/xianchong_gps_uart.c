@@ -472,6 +472,9 @@ int xianchong_gps_uart_init(int uart_num, u16 rx_pin)
 #if defined(TCFG_ASR_UART_ENABLE) && TCFG_ASR_UART_ENABLE
 #error "GPS UART2 test requires ASR UART disabled"
 #endif
+#if TCFG_XC_LCD_ENABLE && TCFG_GPS_UART_TEST_RX_PORT == TCFG_XC_LCD_RESET
+#error "GPS RX conflicts with LCD reset; disable LCD or select another RX pin"
+#endif
 
 static int gps_uart_test_init(void)
 {
