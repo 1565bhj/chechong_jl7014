@@ -1083,6 +1083,7 @@
 <Unit filename="apps/watch/aec/br28/audio_aec_online.h" />
 <Unit filename="apps/watch/app_main.c"><Option compilerVer="CC"/></Unit>
 <Unit filename="apps/watch/board/br28/board_7014f5_demo/xianchong_asr_uart.c"><Option compilerVer="CC"/></Unit>
+<Unit filename="apps/watch/board/br28/board_7014f5_demo/xianchong_gps_uart.c"><Option compilerVer="CC"/></Unit>
 <Unit filename="apps/watch/board/br28/board_7014f5_demo/xianchong_lcd.c"><Option compilerVer="CC"/></Unit>
 <Unit filename="apps/watch/board/br28/board_7014f5_demo/xianchong_lcd.h" />
 <Unit filename="apps/watch/board/br28/board_7014f5_demo/xianchong_joy_auth.c"><Option compilerVer="CC"/></Unit>
