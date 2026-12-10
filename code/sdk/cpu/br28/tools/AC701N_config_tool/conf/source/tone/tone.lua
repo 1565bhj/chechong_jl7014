@@ -20,6 +20,7 @@ local tone_defaults =  {
 	{"开机",      srcdir .. '/tone_file/power_on.wtg'},
 	{"来电",      srcdir .. '/tone_file/ring.wtg'},
 	{"最大音量",  srcdir .. '/tone_file/vol_max.wtg'},
+	{"成功连接服务器",  srcdir .. '/tone_file/serve_conn.wav'},
 };
 
 -- 设置中文名称对应的文件名
@@ -44,6 +45,7 @@ cfg:addToneNameMap{
 	{"开机",            "power_on"},
 	{"来电",            "ring"},
 	{"最大音量",        "vol_max"},
+	{"成功连接服务器",  "serve_conn"},
 	-- 添加更多
 	-- 如果没有，就会使用文件名
 };

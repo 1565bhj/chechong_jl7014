@@ -45,7 +45,6 @@ enum {
     IDEX_TONE_RECORD,
     IDEX_TONE_UDISK,
     IDEX_TONE_SD,
-    IDEX_TONE_SERVER_CONN,
     IDEX_TONE_NONE = 0xFF,
 };
 
@@ -76,7 +75,6 @@ enum {
 #define TONE_RTC 				TONE_RES_ROOT_PATH"tone/rtc.*"
 #define TONE_RECORD 			TONE_RES_ROOT_PATH"tone/record.*"
 #define TONE_SPDIF 			    TONE_RES_ROOT_PATH"tone/spdif.*"
-#define TONE_SERVER_CONN 		TONE_RES_ROOT_PATH"tone/succ_conn.*".*"
 
 #ifdef CONFIG_CPU_BR18
 #undef TONE_POWER_ON

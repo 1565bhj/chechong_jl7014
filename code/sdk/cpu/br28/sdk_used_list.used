@@ -20,16 +20,7 @@
 
 
 
-fat_vfs_ops
-
-
-
 sdfile_vfs_ops
-
-
-nor_fs_vfs_ops
-nor_sdfile_vfs_ops
-fat_sdfile_fat_ops
 sbc_decoder
 
 
@@ -47,14 +38,6 @@ cvsd_decoder
 
 
 pcm_decoder
-
-
-
-
-
-
-
-mp3_decoder
 g729_decoder
 cvsd_encoder
 
