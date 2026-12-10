@@ -12,3 +12,25 @@
 
 # UI editor session logs
 **/project/debug/*.log
+
+# 编译/链接中间产物（每次构建自动生成，勿提交）
+*.bc
+*.elf.o
+*.elf.resolution.txt
+
+# 链接脚本与下载配置：由 sdk_ld.c / p11_ld.c / isd_config_rule.c 预处理生成
+/code/sdk/cpu/br28/sdk.ld
+/code/p11_code/cpu/br28/p11.ld
+/code/sdk/cpu/br28/tools/isd_config.ini
+
+# 链接映射表与体积/符号报告
+/code/sdk/cpu/br28/tools/sdk.map
+/code/p11_code/cpu/br28/post_build/*.map
+/code/p11_code/cpu/br28/post_build/*.txt
+
+# p11 银行分包产物（BankLink.exe 从 elf 生成）
+/code/p11_code/cpu/br28/post_build/*.bin
+
+# 配置工具运行态输出（output/default/ 是基线，保留）
+/code/sdk/cpu/br28/tools/AC701N_config_tool/conf/output/cfg_tool_state_complete.lua
+/code/sdk/cpu/br28/tools/AC701N_config_tool/conf/output/extra_tones/
