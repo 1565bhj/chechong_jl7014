@@ -34,3 +34,6 @@
 # 配置工具运行态输出（output/default/ 是基线，保留）
 /code/sdk/cpu/br28/tools/AC701N_config_tool/conf/output/cfg_tool_state_complete.lua
 /code/sdk/cpu/br28/tools/AC701N_config_tool/conf/output/extra_tones/
+
+# 提示音 wtg 由 tone_file/*.wav 转换生成，只提交 wav 源文件
+/code/sdk/cpu/br28/tools/AC701N_config_tool/conf/source/tone_file/*.wtg
